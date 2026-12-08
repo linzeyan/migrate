@@ -163,6 +163,9 @@ func run(ctx context.Context, opts Options, args []string, stdout io.Writer) err
 		args = args[1:]
 	}
 
+	if g.step < 0 {
+		return usageError{"--step must be positive"}
+	}
 	if cmd == "make" {
 		if len(rest) != 1 {
 			return usageError{"make needs exactly one name, e.g. migrate make create_users"}
@@ -310,8 +313,11 @@ func runDiff(ctx context.Context, opts Options, g globals, name string, stdout i
 	if err != nil {
 		return err
 	}
+	for _, w := range plan.Warnings {
+		fmt.Fprintln(stdout, "warning: "+w)
+	}
 	if plan.Empty() {
-		fmt.Fprintln(stdout, "schema is up to date; no migration written")
+		fmt.Fprintln(stdout, "tables are up to date; no migration written")
 		return nil
 	}
 	path, err := makeFile(g.dir, name, plan.File(), time.Now())

@@ -40,9 +40,11 @@ DROP TABLE users;
 ```
 
 - The version is the UTC time the file was made, so branches do not collide.
-- Statements are split on a `;` at the end of a line. Wrap bodies that contain
-  such lines (functions, triggers) in `-- +migrate StatementBegin` /
-  `-- +migrate StatementEnd`.
+- Statements are split on a `;` at the end of a line, ignoring semicolons
+  inside strings, quoted identifiers, `/* */` comments and PostgreSQL `$$`
+  bodies. Bodies with bare semicolons inside — `BEGIN … END` in SQLite and
+  MySQL triggers or procedures — go between `-- +migrate StatementBegin` and
+  `-- +migrate StatementEnd`. A string or comment left open is a parse error.
 - SQL Server files are split on `GO` lines instead, like `sqlcmd`.
 - Each migration runs in one transaction. Add `-- +migrate NoTransaction`
   inside a section for statements that cannot, such as
@@ -124,6 +126,11 @@ version where `diff` replays your migrations in a scratch schema it creates
 and drops; a throwaway container is ideal. SQLite needs none. Review the file
 before you commit it: a diff knows structure, not intent — a renamed column
 shows up as drop and add.
+
+Only tables, columns, indexes, keys and checks are compared. Views,
+functions, procedures, triggers and events that exist on one side only are
+printed as warnings for you to write by hand; when they exist on both sides
+their definitions are not compared.
 
 ## Use it as a library
 

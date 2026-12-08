@@ -33,6 +33,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -190,6 +191,9 @@ func (m *Migrator) Migrations() []*Migration { return m.migrations }
 // 0, otherwise at most steps. Migrations applied by one call share a batch
 // number, which Rollback uses.
 func (m *Migrator) Up(ctx context.Context, steps int) ([]Result, error) {
+	if steps < 0 {
+		return nil, fmt.Errorf("steps must be 0 (all) or positive, got %d", steps)
+	}
 	var res []Result
 	err := m.session(ctx, func(conn *sql.Conn) (err error) {
 		res, err = m.up(ctx, conn, steps)
@@ -201,6 +205,9 @@ func (m *Migrator) Up(ctx context.Context, steps int) ([]Result, error) {
 // Rollback reverts the last batch when steps is 0, otherwise the last steps
 // migrations, newest first.
 func (m *Migrator) Rollback(ctx context.Context, steps int) ([]Result, error) {
+	if steps < 0 {
+		return nil, fmt.Errorf("steps must be 0 (last batch) or positive, got %d", steps)
+	}
 	var res []Result
 	err := m.session(ctx, func(conn *sql.Conn) (err error) {
 		res, err = m.rollback(ctx, conn, steps, false)
@@ -243,6 +250,9 @@ func (m *Migrator) Fresh(ctx context.Context) ([]Result, error) {
 	err := m.session(ctx, func(conn *sql.Conn) (err error) {
 		if err := m.d.dropAllTables(ctx, conn); err != nil {
 			return fmt.Errorf("drop tables: %w", err)
+		}
+		if _, err := conn.ExecContext(ctx, `DROP TABLE IF EXISTS `+m.table); err != nil {
+			return fmt.Errorf("drop history table: %w", err)
 		}
 		if err := m.ensureTable(ctx, conn); err != nil {
 			return err
@@ -353,7 +363,22 @@ func (m *Migrator) ensureTable(ctx context.Context, conn *sql.Conn) error {
 	if _, err := conn.ExecContext(ctx, m.d.createTableSQL(m.table)); err != nil {
 		return fmt.Errorf("create history table %s: %w", m.table, err)
 	}
-	return nil
+	probe := func(cols string) error {
+		rows, err := conn.QueryContext(ctx, `SELECT `+cols+` FROM `+m.table+` WHERE 1 = 0`)
+		if err == nil {
+			rows.Close()
+		}
+		return err
+	}
+	err := probe("version, name, batch, checksum, applied_at, duration_ms")
+	if err == nil {
+		return nil
+	}
+	if probe("version, dirty") == nil {
+		return fmt.Errorf("history table %s was created by golang-migrate (it has a dirty column); "+
+			"choose another table with --table / Config.Table, or drop it after moving its state over", m.table)
+	}
+	return fmt.Errorf("table %s exists but is not a migrate history table (choose another with --table / Config.Table): %w", m.table, err)
 }
 
 func (m *Migrator) applied(ctx context.Context, conn *sql.Conn) (map[int64]record, error) {
@@ -523,6 +548,9 @@ func (m *Migrator) apply(ctx context.Context, conn *sql.Conn, mig *Migration, di
 
 func (m *Migrator) execAll(ctx context.Context, conn *sql.Conn, mig *Migration, dir Direction, sec *Section) error {
 	fail := func(i int, stmt string, err error) error {
+		if cerr := ctx.Err(); cerr != nil && !errors.Is(err, cerr) {
+			err = fmt.Errorf("%w (%v)", cerr, err)
+		}
 		e := &MigrationError{Version: mig.Version, Name: mig.Name, Direction: dir, Err: err}
 		if sec.Func == nil {
 			e.Statement, e.Total, e.SQL = i+1, len(sec.Statements), stmt
@@ -538,7 +566,7 @@ func (m *Migrator) execAll(ctx context.Context, conn *sql.Conn, mig *Migration, 
 		return e
 	}
 	if sec.Func != nil {
-		if err := sec.Func(ctx, conn); err != nil {
+		if err := callFunc(ctx, conn, sec.Func); err != nil {
 			return fail(0, "", err)
 		}
 		return nil
@@ -589,4 +617,13 @@ func snippet(s string) string {
 		return s[:limit] + "…"
 	}
 	return s
+}
+
+func callFunc(ctx context.Context, conn *sql.Conn, f Func) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("panic: %v", r)
+		}
+	}()
+	return f(ctx, conn)
 }

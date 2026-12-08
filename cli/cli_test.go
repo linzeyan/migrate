@@ -105,7 +105,7 @@ func TestDiffWritesAMigrationThatUpBringsUpToDate(t *testing.T) {
 		t.Fatalf("up: %d %q %q", code, out, stderr)
 	}
 	code, out, _ = runCLI(t, append([]string{"diff", "again", "--to", db}, flags...)...)
-	if code != 0 || !strings.Contains(out, "up to date") {
+	if code != 0 || !strings.Contains(out, "tables are up to date") {
 		t.Fatalf("live database matches the migrations, want no new file: %d %q", code, out)
 	}
 	code, _, stderr = runCLI(t, append([]string{"diff", "x", "--schema", schema, "--dev-url", "sqlserver://sa:x@localhost"}, flags...)...)

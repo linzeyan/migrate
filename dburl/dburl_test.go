@@ -37,3 +37,21 @@ func TestMySQLURLBecomesDriverDSN(t *testing.T) {
 		t.Error("statements are sent one by one; multiStatements must stay off")
 	}
 }
+
+func TestErrorsDoNotLeakPasswords(t *testing.T) {
+	for _, u := range []string{
+		"mysql://app:s3cretpw@db.local:notaport/shop",
+		"mysql://app:s3cretpw@db.local/shop?tls=%zz",
+		"postgres://app:s3cretpw@db.local:notaport/shop",
+		"sqlserver://app:s3cretpw@db.local:notaport?database=x",
+	} {
+		db, _, err := Open(u)
+		if err == nil {
+			err = db.Ping()
+			db.Close()
+		}
+		if err != nil && strings.Contains(err.Error(), "s3cretpw") {
+			t.Errorf("%s: error leaks the password: %v", u[:strings.Index(u, ":")], err)
+		}
+	}
+}

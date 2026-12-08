@@ -30,6 +30,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	atlasmigrate "ariga.io/atlas/sql/migrate"
@@ -61,7 +62,7 @@ type Options struct {
 
 // Target supplies the desired schema.
 type Target interface {
-	inspect(ctx context.Context, e *engine) (*schema.Schema, error)
+	inspect(ctx context.Context, e *engine) (*snapshot, error)
 }
 
 // FromSQL is a desired schema written as plain SQL (CREATE TABLE …),
@@ -78,9 +79,14 @@ type Plan struct {
 	// NoTransaction is set when the statements cannot run inside a
 	// transaction (Atlas says so for some SQLite table rebuilds).
 	NoTransaction bool
+	// Warnings name objects diff cannot compare (views, functions,
+	// procedures, triggers, events) that exist on only one side. Their
+	// changes are not in Up or Down; write them by hand. Objects present on
+	// both sides are not compared at all, so a changed view body goes unseen.
+	Warnings []string
 }
 
-// Empty reports whether the schemas already match.
+// Empty reports whether the tables already match. Check Warnings too.
 func (p *Plan) Empty() bool { return len(p.Up) == 0 }
 
 // Generate compares the schema the migrations produce with target.
@@ -106,20 +112,92 @@ func Generate(ctx context.Context, opts Options, target Target) (*Plan, error) {
 	if err != nil {
 		return nil, fmt.Errorf("desired schema: %w", err)
 	}
-	desired.Name = current.Name
+	desired.schema.Name = current.schema.Name
+	warnings := onlyOnOneSide(current.others, desired.others)
 
-	up, upTx, err := e.plan(ctx, current, desired)
+	up, upTx, err := e.plan(ctx, current.schema, desired.schema)
 	if err != nil {
 		return nil, err
 	}
 	if len(up) == 0 {
-		return &Plan{}, nil
+		return &Plan{Warnings: warnings}, nil
 	}
-	down, downTx, err := e.plan(ctx, desired, current)
+	down, downTx, err := e.plan(ctx, desired.schema, current.schema)
 	if err != nil {
 		return nil, err
 	}
-	return &Plan{Up: up, Down: down, NoTransaction: !upTx || !downTx}, nil
+	return &Plan{Up: up, Down: down, NoTransaction: !upTx || !downTx, Warnings: warnings}, nil
+}
+
+type snapshot struct {
+	schema *schema.Schema
+	others []string
+}
+
+func onlyOnOneSide(current, desired []string) []string {
+	var out []string
+	for _, o := range desired {
+		if !slices.Contains(current, o) {
+			out = append(out, o+" is in the desired schema only; diff cannot create it, add it by hand")
+		}
+	}
+	for _, o := range current {
+		if !slices.Contains(desired, o) {
+			out = append(out, o+" is not in the desired schema; diff cannot drop it, do it by hand")
+		}
+	}
+	return out
+}
+
+func (e *engine) others(ctx context.Context, conn *sql.Conn, name string) ([]string, error) {
+	var q string
+	switch e.dialect {
+	case migrate.Postgres:
+		q = `SELECT CASE c.relkind WHEN 'm' THEN 'materialized view ' ELSE 'view ' END || c.relname
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = $1 AND c.relkind IN ('v', 'm')
+UNION ALL
+SELECT CASE p.prokind WHEN 'p' THEN 'procedure ' ELSE 'function ' END || p.proname
+FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+LEFT JOIN pg_depend d ON d.objid = p.oid AND d.deptype = 'e'
+WHERE n.nspname = $1 AND d.objid IS NULL
+UNION ALL
+SELECT 'trigger ' || t.tgname || ' on ' || c.relname
+FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = $1 AND NOT t.tgisinternal`
+	case migrate.MySQL:
+		q = `SELECT CONCAT('view ', table_name) FROM information_schema.views WHERE table_schema = ?
+UNION ALL
+SELECT CONCAT(LOWER(routine_type), ' ', routine_name) FROM information_schema.routines WHERE routine_schema = ?
+UNION ALL
+SELECT CONCAT('trigger ', trigger_name) FROM information_schema.triggers WHERE trigger_schema = ?
+UNION ALL
+SELECT CONCAT('event ', event_name) FROM information_schema.events WHERE event_schema = ?`
+	default:
+		q = `SELECT type || ' ' || name FROM sqlite_master WHERE type IN ('view', 'trigger') AND name NOT LIKE 'sqlite_%'`
+	}
+	args := []any{}
+	switch e.dialect {
+	case migrate.Postgres:
+		args = []any{name}
+	case migrate.MySQL:
+		args = []any{name, name, name, name}
+	}
+	rows, err := conn.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list views, functions and triggers: %w", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	slices.Sort(out)
+	return out, rows.Err()
 }
 
 // File renders a plan as a migration file.
@@ -147,7 +225,7 @@ func (p *Plan) File() string {
 
 type sqlTarget string
 
-func (t sqlTarget) inspect(ctx context.Context, e *engine) (*schema.Schema, error) {
+func (t sqlTarget) inspect(ctx context.Context, e *engine) (*snapshot, error) {
 	m, err := migrate.Parse("-- +migrate Up\n"+string(t), e.dialect)
 	if err != nil {
 		return nil, err
@@ -159,7 +237,7 @@ func (t sqlTarget) inspect(ctx context.Context, e *engine) (*schema.Schema, erro
 
 type dbTarget struct{ db *sql.DB }
 
-func (t dbTarget) inspect(ctx context.Context, e *engine) (*schema.Schema, error) {
+func (t dbTarget) inspect(ctx context.Context, e *engine) (*snapshot, error) {
 	conn, err := t.db.Conn(ctx)
 	if err != nil {
 		return nil, err
@@ -245,15 +323,23 @@ func (e *engine) driver(q schema.ExecQuerier) (atlasmigrate.Driver, error) {
 	}
 }
 
-func (e *engine) inspectSchema(ctx context.Context, conn *sql.Conn, name string) (*schema.Schema, error) {
+func (e *engine) inspectSchema(ctx context.Context, conn *sql.Conn, name string) (*snapshot, error) {
 	drv, err := e.driver(conn)
 	if err != nil {
 		return nil, err
 	}
-	return drv.InspectSchema(ctx, name, &schema.InspectOptions{Exclude: []string{e.table}})
+	s, err := drv.InspectSchema(ctx, name, &schema.InspectOptions{Exclude: []string{e.table}})
+	if err != nil {
+		return nil, err
+	}
+	others, err := e.others(ctx, conn, name)
+	if err != nil {
+		return nil, err
+	}
+	return &snapshot{schema: s, others: others}, nil
 }
 
-func (e *engine) scratch(ctx context.Context, fill func(context.Context, *sql.Conn) error) (*schema.Schema, error) {
+func (e *engine) scratch(ctx context.Context, fill func(context.Context, *sql.Conn) error) (*snapshot, error) {
 	if e.dialect == migrate.SQLite {
 		return e.scratchSQLite(ctx, fill)
 	}
@@ -286,7 +372,7 @@ func (e *engine) scratch(ctx context.Context, fill func(context.Context, *sql.Co
 	return e.inspectSchema(ctx, conn, name)
 }
 
-func (e *engine) scratchSQLite(ctx context.Context, fill func(context.Context, *sql.Conn) error) (*schema.Schema, error) {
+func (e *engine) scratchSQLite(ctx context.Context, fill func(context.Context, *sql.Conn) error) (*snapshot, error) {
 	b := make([]byte, 6)
 	_, _ = rand.Read(b)
 	db, err := sql.Open("sqlite", filepath.Join(e.tmpDir, hex.EncodeToString(b)+".db"))

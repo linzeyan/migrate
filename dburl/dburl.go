@@ -61,8 +61,11 @@ func Open(url string) (*sql.DB, migrate.Dialect, error) {
 
 func mysqlDSN(raw string) (string, error) {
 	u, err := neturl.Parse(raw)
+	if ue, ok := errors.AsType[*neturl.Error](err); ok {
+		return "", fmt.Errorf("mysql URL: %w", ue.Err)
+	}
 	if err != nil {
-		return "", fmt.Errorf("mysql URL: %w", err)
+		return "", fmt.Errorf("mysql URL: invalid")
 	}
 	cfg, err := mysqldrv.ParseDSN("/?" + u.RawQuery)
 	if err != nil {

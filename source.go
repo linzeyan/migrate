@@ -122,6 +122,10 @@ func Load(fsys fs.FS, d Dialect) ([]*Migration, error) {
 			continue
 		}
 		m := fileNameRe.FindStringSubmatch(e.Name())
+		if m != nil && (strings.HasSuffix(m[2], ".up") || strings.HasSuffix(m[2], ".down")) {
+			return nil, fmt.Errorf("%s: looks like golang-migrate's .up.sql/.down.sql layout; "+
+				"merge each pair into one <version>_<name>.sql with \"-- +migrate Up\" and \"-- +migrate Down\" sections", e.Name())
+		}
 		if m == nil {
 			return nil, fmt.Errorf("%s: file name must be <version>_<name>.sql", e.Name())
 		}
@@ -153,23 +157,29 @@ func Load(fsys fs.FS, d Dialect) ([]*Migration, error) {
 // Parse parses the contents of one migration file. Version, Name and Source
 // are left empty.
 func Parse(content string, d Dialect) (*Migration, error) {
-	content = strings.ReplaceAll(content, "\r\n", "\n")
+	content = strings.TrimPrefix(strings.ReplaceAll(content, "\r\n", "\n"), "\ufeff")
 	sum := sha256.Sum256([]byte(content))
 	m := &Migration{Checksum: hex.EncodeToString(sum[:])}
 
 	var (
 		cur        *Section
 		buf        strings.Builder
+		hasCode    bool
 		inBlock    bool
 		sawUp      bool
 		statements *[]string
+		lex        = lexer{dialect: d.Name()}
 	)
 	flush := func() {
 		s := strings.TrimSpace(buf.String())
 		buf.Reset()
-		if s != "" && !onlyComments(s) && statements != nil {
+		if hasCode && statements != nil {
 			*statements = append(*statements, s)
 		}
+		hasCode = false
+	}
+	unterminated := func(lineNo int) error {
+		return fmt.Errorf("line %d: %s is not closed", lineNo, lex.open())
 	}
 
 	sc := bufio.NewScanner(strings.NewReader(content))
@@ -179,7 +189,7 @@ func Parse(content string, d Dialect) (*Migration, error) {
 		lineNo++
 		line := sc.Text()
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, directivePrefix) {
+		if strings.HasPrefix(trimmed, directivePrefix) && (inBlock || lex.clean()) {
 			dir := strings.TrimSpace(strings.TrimPrefix(trimmed, directivePrefix))
 			switch dir {
 			case "Up", "Down":
@@ -234,18 +244,24 @@ func Parse(content string, d Dialect) (*Migration, error) {
 		}
 
 		if cur == nil {
-			if trimmed != "" && !strings.HasPrefix(trimmed, "--") {
+			if code, _ := lex.line(line); code {
 				return nil, fmt.Errorf("line %d: SQL before \"-- +migrate Up\"", lineNo)
 			}
 			continue
 		}
-		if !inBlock && d.isBatchSeparator(trimmed) {
+		if inBlock {
+			buf.WriteString(line + "\n")
+			hasCode = hasCode || trimmed != ""
+			continue
+		}
+		if lex.clean() && d.isBatchSeparator(trimmed) {
 			flush()
 			continue
 		}
-		buf.WriteString(line)
-		buf.WriteByte('\n')
-		if !inBlock && d.splitsOnSemicolon() && strings.HasSuffix(trimmed, ";") {
+		code, ends := lex.line(line)
+		buf.WriteString(line + "\n")
+		hasCode = hasCode || code
+		if ends && d.splitsOnSemicolon() {
 			flush()
 		}
 	}
@@ -255,6 +271,9 @@ func Parse(content string, d Dialect) (*Migration, error) {
 	if inBlock {
 		return nil, errors.New("StatementBegin without StatementEnd")
 	}
+	if !lex.clean() {
+		return nil, unterminated(lineNo)
+	}
 	flush()
 	if !sawUp {
 		return nil, errors.New(`missing "-- +migrate Up"`)
@@ -262,14 +281,86 @@ func Parse(content string, d Dialect) (*Migration, error) {
 	return m, nil
 }
 
-func onlyComments(s string) bool {
-	for line := range strings.SplitSeq(s, "\n") {
-		t := strings.TrimSpace(line)
-		if t != "" && !strings.HasPrefix(t, "--") {
-			return false
-		}
+type lexer struct {
+	dialect string
+	quote   byte
+	block   bool
+	dollar  string
+}
+
+var dollarTagRe = regexp.MustCompile(`^\$([A-Za-z_][A-Za-z0-9_]*)?\$`)
+
+func (l *lexer) clean() bool { return l.quote == 0 && !l.block && l.dollar == "" }
+
+func (l *lexer) open() string {
+	switch {
+	case l.block:
+		return "a /* comment"
+	case l.dollar != "":
+		return "a " + l.dollar + " quoted body"
+	default:
+		return "a " + string(l.quote) + " quote"
 	}
-	return true
+}
+
+func (l *lexer) line(s string) (code, endsWithSemicolon bool) {
+	var last byte
+	for i := 0; i < len(s); {
+		c := s[i]
+		switch {
+		case l.block:
+			if strings.HasPrefix(s[i:], "*/") {
+				l.block = false
+				i += 2
+				continue
+			}
+			i++
+			continue
+		case l.dollar != "":
+			if strings.HasPrefix(s[i:], l.dollar) {
+				i += len(l.dollar)
+				l.dollar, last = "", '$'
+				continue
+			}
+			i++
+			continue
+		case l.quote != 0:
+			if c == '\\' && l.dialect == "mysql" && l.quote != '`' {
+				i += 2
+				continue
+			}
+			if c == l.quote {
+				l.quote, last = 0, c
+			}
+			i++
+			continue
+		}
+		if c == ' ' || c == '\t' {
+			i++
+			continue
+		}
+		if strings.HasPrefix(s[i:], "--") {
+			break
+		}
+		if strings.HasPrefix(s[i:], "/*") {
+			l.block = true
+			i += 2
+			continue
+		}
+		code, last = true, c
+		switch {
+		case c == '\'' || c == '"' || (c == '`' && l.dialect == "mysql"):
+			l.quote = c
+		case c == '$' && l.dialect == "postgres":
+			if tag := dollarTagRe.FindString(s[i:]); tag != "" {
+				l.dollar = tag
+				i += len(tag)
+				continue
+			}
+		}
+		i++
+	}
+	return code, last == ';' && l.clean()
 }
 
 func cmpInt64(a, b int64) int {
