@@ -1,0 +1,81 @@
+// Package dburl opens a database from a URL and picks the matching
+// migrate.Dialect. Importing it links every supported driver.
+package dburl
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	neturl "net/url"
+	"strings"
+
+	mysqldrv "github.com/go-sql-driver/mysql"
+	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/linzeyan/migrate"
+	_ "github.com/microsoft/go-mssqldb"
+	_ "modernc.org/sqlite"
+)
+
+// Open turns a database URL into a *sql.DB and its migrate.Dialect.
+//
+//	postgres://user:pass@host:5432/db?sslmode=disable   (also postgresql://)
+//	mysql://user:pass@host:3306/db                      (also mariadb://; parseTime is forced on)
+//	sqlserver://user:pass@host:1433?database=db         (also mssql://)
+//	sqlite:///absolute/path.db, sqlite://relative.db    (busy_timeout defaults to 10s)
+func Open(url string) (*sql.DB, migrate.Dialect, error) {
+	scheme, rest, ok := strings.Cut(url, ":")
+	if !ok {
+		return nil, nil, fmt.Errorf("database URL has no scheme; expected postgres://… or sqlite://…")
+	}
+	switch strings.ToLower(scheme) {
+	case "postgres", "postgresql":
+		db, err := sql.Open("pgx", url)
+		return db, migrate.Postgres, err
+	case "mysql", "mariadb":
+		dsn, err := mysqlDSN(url)
+		if err != nil {
+			return nil, nil, err
+		}
+		db, err := sql.Open("mysql", dsn)
+		return db, migrate.MySQL, err
+	case "sqlserver", "mssql":
+		db, err := sql.Open("sqlserver", "sqlserver:"+rest)
+		return db, migrate.SQLServer, err
+	case "sqlite", "sqlite3":
+		path := strings.TrimPrefix(rest, "//")
+		if path == "" {
+			return nil, nil, errors.New("sqlite URL has no path")
+		}
+		if !strings.Contains(path, "busy_timeout") {
+			sep := "?"
+			if strings.Contains(path, "?") {
+				sep = "&"
+			}
+			path += sep + "_pragma=busy_timeout(10000)"
+		}
+		db, err := sql.Open("sqlite", path)
+		return db, migrate.SQLite, err
+	}
+	return nil, nil, fmt.Errorf("unsupported database scheme %q (supported: postgres, mysql, mariadb, sqlserver, sqlite)", scheme)
+}
+
+func mysqlDSN(raw string) (string, error) {
+	u, err := neturl.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("mysql URL: %w", err)
+	}
+	cfg, err := mysqldrv.ParseDSN("/?" + u.RawQuery)
+	if err != nil {
+		return "", fmt.Errorf("mysql URL parameters: %w", err)
+	}
+	cfg.User = u.User.Username()
+	cfg.Passwd, _ = u.User.Password()
+	cfg.Net = "tcp"
+	cfg.Addr = u.Host
+	if u.Port() == "" {
+		cfg.Addr = u.Hostname() + ":3306"
+	}
+	cfg.DBName = strings.TrimPrefix(u.Path, "/")
+	cfg.ParseTime = true
+	return cfg.FormatDSN(), nil
+}
