@@ -11,7 +11,7 @@ RUN       := mise exec --
 PLATFORMS := darwin/arm64 darwin/amd64 linux/amd64 linux/arm64 windows/amd64 windows/arm64
 
 .DEFAULT_GOAL := help
-.PHONY: help setup build test lint fmt check clean release
+.PHONY: help setup build test cover fuzz lint fmt check clean release
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) \
@@ -25,8 +25,19 @@ setup: ## Install tools and the git hooks
 build: ## Build the CLI into build/migrate
 	go build -o $(OUT)/migrate ./cmd/migrate
 
-test: ## All tests; needs docker for the server databases
-	scripts/with-dbs.sh go test -count=1 -timeout 45m ./...
+COVER_MIN := 80
+
+test: ## All tests; needs docker for the server databases; writes build/cover.out
+	@mkdir -p $(OUT)
+	scripts/with-dbs.sh go test -count=1 -timeout 45m -coverpkg=./... -coverprofile=$(OUT)/cover.out ./...
+
+cover: ## Fail when the coverage make test measured is under COVER_MIN percent
+	@total=$$(go tool cover -func=$(OUT)/cover.out | awk '/^total:/ {sub("%", "", $$3); print $$3}'); \
+		echo "coverage $$total% (minimum $(COVER_MIN)%)"; \
+		awk -v t="$$total" -v m="$(COVER_MIN)" 'BEGIN { exit !(t >= m) }'
+
+fuzz: ## Run every fuzz target for FUZZTIME each (default 30s)
+	scripts/fuzz.sh
 
 # The last line lets .githooks/pre-push skip a tree that already passed.
 lint: ## Format and lint checks (run here and in pre-push, not in CI)
@@ -38,7 +49,7 @@ lint: ## Format and lint checks (run here and in pre-push, not in CI)
 fmt: ## Format in place
 	gofmt -w .
 
-check: lint test ## Everything CI gates on
+check: lint test cover ## Everything CI gates on
 
 clean: ## Remove build output
 	rm -rf $(OUT)

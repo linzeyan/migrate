@@ -129,7 +129,7 @@ func TestFailedMigrationLeavesNothingBehindAndCanBeRetried(t *testing.T) {
 	testdb.Each(t, func(t *testing.T, tg testdb.Target) {
 		ctx := context.Background()
 		fsys := fstest.MapFS{
-			"1_a.sql": file("CREATE TABLE a (id INT);"+stmtSep(tg)+"CREATE TABLE broken (id INT;", "DROP TABLE a;"),
+			"1_a.sql": file("CREATE TABLE a (id INT);"+stmtSep(tg)+"INSERT INTO no_such_table (id) VALUES (1);", "DROP TABLE a;"),
 		}
 		_, err := newMigrator(t, tg, fsys).Up(ctx, 0)
 		var me *migrate.MigrationError

@@ -6,6 +6,7 @@ toolchain go1.27.1
 
 require (
 	ariga.io/atlas v1.4.0
+	github.com/BurntSushi/toml v1.6.0
 	github.com/go-mysql-org/go-mysql v1.17.0
 	github.com/go-sql-driver/mysql v1.11.0
 	github.com/jackc/pglogrepl v0.0.0-20261204222550-53adf47f3b05

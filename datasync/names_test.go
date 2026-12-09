@@ -29,6 +29,7 @@ func TestNameStyles(t *testing.T) {
 		{"名前", "名前", "名前"},
 		{"Ünïcode_Straße", "ünïcode_straße", "ÜnïcodeStraße"},
 		{"---", "---", "---"},
+		{"Cafe\u0301Table", "cafe\u0301_table", "Cafe\u0301Table"},
 	}
 	for _, c := range cases {
 		if got := snakeCase(c.in); got != c.snake {

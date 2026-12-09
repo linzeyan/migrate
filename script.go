@@ -73,6 +73,9 @@ func (m *Migrator) peekApplied(ctx context.Context) (map[int64]record, error) {
 //	migs, _ := m.PlanUp(ctx, 0)
 //	_ = m.WriteScript(os.Stdout, migs, migrate.DirUp)
 func (m *Migrator) WriteScript(w io.Writer, migs []*Migration, dir Direction) error {
+	if err := m.check(migs, dir); err != nil {
+		return err
+	}
 	s := scriptWriter{d: m.d}
 	s.comment("Written by migrate. Run it with a client that stops at the first error.")
 	s.text("\n")

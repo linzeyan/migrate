@@ -346,7 +346,7 @@ func TestCockroachRollsBackDDLWhenAutocommitBeforeDDLIsOff(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer db.Close()
-		fsys := fstest.MapFS{"1_a.sql": file("CREATE TABLE a (id INT);\nCREATE TABLE broken (id INT;", "DROP TABLE a;")}
+		fsys := fstest.MapFS{"1_a.sql": file("CREATE TABLE a (id INT);\nINSERT INTO no_such_table (id) VALUES (1);", "DROP TABLE a;")}
 		m, err := migrate.New(db, d, fsys, migrate.Config{})
 		if err != nil {
 			t.Fatal(err)

@@ -59,11 +59,15 @@ func words(s string) []string {
 	rs := []rune(s)
 	for i, r := range rs {
 		switch {
+		case unicode.IsMark(r):
 		case !unicode.IsLetter(r) && !unicode.IsDigit(r):
 			flush()
 			continue
 		case unicode.IsUpper(r) && len(cur) > 0:
 			prev := cur[len(cur)-1]
+			for k := len(cur) - 2; unicode.IsMark(prev) && k >= 0; k-- {
+				prev = cur[k]
+			}
 			nextLower := i+1 < len(rs) && unicode.IsLower(rs[i+1])
 			if unicode.IsLower(prev) || unicode.IsDigit(prev) || unicode.IsUpper(prev) && nextLower {
 				flush()

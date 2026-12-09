@@ -1,0 +1,45 @@
+# migrate.toml: settings migrate reads from the directory it runs in, so
+# commands need no long flags. Copy it next to your migrations and edit.
+#
+# A command-line flag beats its environment variable, which beats [env.NAME],
+# which beats the top level. ${NAME} is replaced with the environment
+# variable NAME, and an unset one is an error, so secrets stay out of the
+# file. Relative paths are relative to this file.
+
+# migrate up, status, rollback, ... (--database, --dir, --table)
+database = "postgres://app:${DB_PASSWORD}@localhost:5432/app?sslmode=disable"
+dir = "migrations"
+table = "schema_migrations"
+
+# migrate diff: an empty scratch database of the same engine (--dev-url)
+dev_url = "postgres://postgres:postgres@localhost:5433/dev?sslmode=disable"
+
+# migrate script and lint without a database: which SQL the files are in
+# (--dialect); taken from database's scheme when not set.
+# dialect = "postgres"
+
+# migrate --env prod up, or MIGRATE_ENV=prod migrate up
+[env.prod]
+database = "postgres://app:${PROD_DB_PASSWORD}@db.internal:5432/app?sslmode=require"
+
+[env.staging]
+database = "postgres://app:${STAGING_DB_PASSWORD}@staging.internal:5432/app"
+
+# migrate sync: one table per job; [sync.default] is used without --job.
+[sync.default]
+source = "mysql://repl:${SOURCE_PASSWORD}@mysql.internal:3306/shop"
+target = "postgres://app:${DB_PASSWORD}@localhost:5432/shop_copy"
+tables = ["users", "orders", "order_items"]   # default: every table with a primary key
+batch = 1000                                  # rows per page
+names = "keep"                                # or "convention"
+
+# --type users.age=smallint, one line per column
+[sync.default.types]
+"users.age" = "smallint"
+"orders.total" = "numeric(12,2)"
+
+# migrate sync --job reports --once, for example from cron
+[sync.reports]
+source = "sqlserver://reader:${MSSQL_PASSWORD}@mssql.internal:1433?database=erp"
+target = "sqlite:///var/lib/reports/erp.db"
+once = true

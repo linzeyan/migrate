@@ -295,12 +295,14 @@ DROP TABLE users;</code></pre>
               <tr><td><code>migrate rollback</code></td><td>Revert the last batch (<code>--step N</code> for N migrations)</td></tr>
               <tr><td><code>migrate redo</code></td><td>Revert and re-apply the last migration</td></tr>
               <tr><td><code>migrate validate</code></td><td>Exit 1 if an applied file changed or is gone</td></tr>
+              <tr><td><code>migrate lint</code></td><td>Check every file without a database, for CI</td></tr>
               <tr><td><code>migrate fresh --force</code></td><td>Drop every table, then up</td></tr>
               <tr><td><code>migrate up --dry-run</code></td><td>Print the SQL up would run, without running it</td></tr>
               <tr><td><code>migrate script</code></td><td>Write a SQL script for a DBA to run by hand</td></tr>
             </tbody>
           </table>
           <p class="notes">The database comes from <code>DATABASE_URL</code> or <code>--database</code>, e.g. <code>postgres://app:secret@localhost:5432/app</code>, <code>mysql://…</code>, <code>sqlserver://…</code>, <code>sqlite://app.db</code>.</p>
+          <p class="notes">Or keep it in a <code>migrate.toml</code> beside your migrations, with an <code>[env.prod]</code> table per environment and <code>${DB_PASSWORD}</code> read from the environment, and run commands without flags.</p>
         </div>
         <div class="stack">
           <pre><code>$ migrate status
@@ -315,6 +317,12 @@ VERSION         NAME          STATE                   BATCH  APPLIED AT
 migrate: up 20261208120000_add_comments: statement 2 of 3: ERROR: relation "post" does not exist (SQLSTATE 42P01)
   ALTER TABLE post ADD COLUMN comment_count INT NOT NULL DEFAULT 0;</code></pre>
           <p class="notes">The failed migration's transaction is rolled back and nothing is recorded. Fix the file and run <code>migrate up</code> again: there is no dirty flag and no <code>force</code>.</p>
+          <pre><code>$ migrate up
+migrate: migrations not run, fix these first:
+  20261210090000_add_index.sql: up statement 1: error:
+  CREATE INDEX CONCURRENTLY cannot run inside a transaction;
+  mark the section "-- +migrate NoTransaction"</code></pre>
+          <p class="notes">Before running anything, <code>up</code> and <code>rollback</code> check the files they are about to run: unclosed quotes, unmatched parentheses, and statements that would end or cannot run in the migration's transaction.</p>
         </div>
       </div>
     </section>

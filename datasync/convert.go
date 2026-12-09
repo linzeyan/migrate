@@ -165,7 +165,23 @@ func ratText(r *big.Rat) string {
 	if r.IsInt() {
 		return r.Num().String()
 	}
-	s := r.FloatString(400)
+	d := new(big.Int).Set(r.Denom())
+	digits := 0
+	for _, f := range []int64{2, 5} {
+		n, rem, fb := 0, new(big.Int), big.NewInt(f)
+		for {
+			q, m := new(big.Int).QuoRem(d, fb, rem)
+			if m.Sign() != 0 {
+				break
+			}
+			d, n = q, n+1
+		}
+		digits = max(digits, n)
+	}
+	if d.Cmp(big.NewInt(1)) != 0 {
+		digits = 400
+	}
+	s := r.FloatString(digits)
 	return strings.TrimRight(strings.TrimRight(s, "0"), ".")
 }
 

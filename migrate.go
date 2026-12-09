@@ -229,6 +229,9 @@ func (m *Migrator) Reset(ctx context.Context) ([]Result, error) {
 // Refresh reverts every applied migration and applies all of them again.
 func (m *Migrator) Refresh(ctx context.Context) ([]Result, error) {
 	var res []Result
+	if err := m.precheck(m.migrations, DirUp); err != nil {
+		return nil, err
+	}
 	err := m.session(ctx, func(conn *sql.Conn) error {
 		down, err := m.rollback(ctx, conn, 0, true)
 		res = down
@@ -246,6 +249,9 @@ func (m *Migrator) Refresh(ctx context.Context) ([]Result, error) {
 // without running Down sections, then applies all migrations. Views, types
 // and other objects are left alone.
 func (m *Migrator) Fresh(ctx context.Context) ([]Result, error) {
+	if err := m.precheck(m.migrations, DirUp); err != nil {
+		return nil, err
+	}
 	var res []Result
 	err := m.session(ctx, func(conn *sql.Conn) (err error) {
 		if err := m.d.dropAllTables(ctx, conn, m.table); err != nil {
@@ -267,6 +273,17 @@ func (m *Migrator) Fresh(ctx context.Context) ([]Result, error) {
 func (m *Migrator) Redo(ctx context.Context) ([]Result, error) {
 	var res []Result
 	err := m.session(ctx, func(conn *sql.Conn) error {
+		applied, err := m.applied(ctx, conn)
+		if err != nil {
+			return err
+		}
+		last, err := m.rollbackTargets(applied, 1, false)
+		if err != nil {
+			return err
+		}
+		if err := m.precheck(last, DirUp); err != nil {
+			return err
+		}
 		down, err := m.rollback(ctx, conn, 1, false)
 		res = down
 		if err != nil || len(down) == 0 {
@@ -416,8 +433,12 @@ func (m *Migrator) up(ctx context.Context, conn *sql.Conn, steps int) ([]Result,
 	if err != nil {
 		return nil, err
 	}
+	pending := m.pending(applied, steps)
+	if err := m.check(pending, DirUp); err != nil {
+		return nil, err
+	}
 	var res []Result
-	for _, mig := range m.pending(applied, steps) {
+	for _, mig := range pending {
 		r, ran, err := m.apply(ctx, conn, mig, DirUp, batch)
 		if err != nil {
 			return res, err
@@ -449,6 +470,9 @@ func (m *Migrator) rollback(ctx context.Context, conn *sql.Conn, steps int, all 
 	}
 	targets, err := m.rollbackTargets(applied, steps, all)
 	if err != nil {
+		return nil, err
+	}
+	if err := m.check(targets, DirDown); err != nil {
 		return nil, err
 	}
 	var res []Result
@@ -504,6 +528,49 @@ func (m *Migrator) rollbackTargets(applied map[int64]record, steps int, all bool
 		targets = append(targets, mig)
 	}
 	return targets, nil
+}
+
+// check refuses migs when Lint finds errors in the sections dir runs, and
+// logs its warnings.
+func (m *Migrator) check(migs []*Migration, dir Direction) error {
+	errs, warns := m.lint(migs, dir)
+	if m.log != nil {
+		for _, w := range warns {
+			fmt.Fprintln(m.log, w)
+		}
+	}
+	if len(errs) > 0 {
+		return &LintError{Problems: errs}
+	}
+	return nil
+}
+
+// precheck is check without the warnings, for a command that checks again
+// right before it runs the sections.
+func (m *Migrator) precheck(migs []*Migration, dir Direction) error {
+	if errs, _ := m.lint(migs, dir); len(errs) > 0 {
+		return &LintError{Problems: errs}
+	}
+	return nil
+}
+
+func (m *Migrator) lint(migs []*Migration, dir Direction) (errs, warns []Problem) {
+	for _, mig := range migs {
+		sec := &mig.Up
+		if dir == DirDown {
+			if sec = mig.Down; sec == nil {
+				continue
+			}
+		}
+		for _, p := range lintSection(mig, dir, sec, m.d) {
+			if p.Severity == SeverityError {
+				errs = append(errs, p)
+			} else {
+				warns = append(warns, p)
+			}
+		}
+	}
+	return errs, warns
 }
 
 func (m *Migrator) apply(ctx context.Context, conn *sql.Conn, mig *Migration, dir Direction, batch int) (Result, bool, error) {

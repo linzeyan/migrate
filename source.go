@@ -121,17 +121,9 @@ func Load(fsys fs.FS, d Dialect) ([]*Migration, error) {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".sql") {
 			continue
 		}
-		m := fileNameRe.FindStringSubmatch(e.Name())
-		if m != nil && (strings.HasSuffix(m[2], ".up") || strings.HasSuffix(m[2], ".down")) {
-			return nil, fmt.Errorf("%s: looks like golang-migrate's .up.sql/.down.sql layout; "+
-				"merge each pair into one <version>_<name>.sql with \"-- +migrate Up\" and \"-- +migrate Down\" sections", e.Name())
-		}
-		if m == nil {
-			return nil, fmt.Errorf("%s: file name must be <version>_<name>.sql", e.Name())
-		}
-		version, err := strconv.ParseInt(m[1], 10, 64)
+		version, name, err := parseFileName(e.Name())
 		if err != nil {
-			return nil, fmt.Errorf("%s: version: %w", e.Name(), err)
+			return nil, fmt.Errorf("%s: %w", e.Name(), err)
 		}
 		if prev, dup := seen[version]; dup {
 			return nil, fmt.Errorf("duplicate version %d: %s and %s", version, prev, e.Name())
@@ -146,12 +138,28 @@ func Load(fsys fs.FS, d Dialect) ([]*Migration, error) {
 			return nil, fmt.Errorf("%s: %w", e.Name(), err)
 		}
 		mig.Version = version
-		mig.Name = m[2]
+		mig.Name = name
 		mig.Source = e.Name()
 		out = append(out, mig)
 	}
 	slices.SortFunc(out, func(a, b *Migration) int { return cmpInt64(a.Version, b.Version) })
 	return out, nil
+}
+
+func parseFileName(file string) (int64, string, error) {
+	m := fileNameRe.FindStringSubmatch(file)
+	if m != nil && (strings.HasSuffix(m[2], ".up") || strings.HasSuffix(m[2], ".down")) {
+		return 0, "", errors.New("looks like golang-migrate's .up.sql/.down.sql layout; " +
+			"merge each pair into one <version>_<name>.sql with \"-- +migrate Up\" and \"-- +migrate Down\" sections")
+	}
+	if m == nil {
+		return 0, "", errors.New("file name must be <version>_<name>.sql")
+	}
+	version, err := strconv.ParseInt(m[1], 10, 64)
+	if err != nil {
+		return 0, "", fmt.Errorf("version: %w", err)
+	}
+	return version, m[2], nil
 }
 
 // Parse parses the contents of one migration file. Version, Name and Source
@@ -173,7 +181,7 @@ func Parse(content string, d Dialect) (*Migration, error) {
 	flush := func() {
 		s := strings.TrimSpace(buf.String())
 		buf.Reset()
-		if hasCode && statements != nil {
+		if hasCode && s != "" && statements != nil {
 			*statements = append(*statements, s)
 		}
 		hasCode = false

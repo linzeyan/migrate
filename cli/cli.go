@@ -73,6 +73,13 @@ Commands:
   refresh         reset, then apply everything       --force
   fresh           drop all tables, then apply all    --force
   validate        fail if an applied file changed or is missing
+  lint            check every migration file without a database: file
+                  names, directives, unclosed quotes, unbalanced parentheses,
+                  client commands, and statements that end or cannot run in
+                  the migration's transaction; exits 1 on errors
+                    --dialect NAME  as for script; default from --database
+                  up, rollback, redo, refresh, fresh and script run the same
+                  checks on the migrations they are about to run first
   sync            copy tables from --source to --target, creating them, then
                   apply the source's changes as they happen (MySQL and MariaDB
                   binary log, PostgreSQL logical replication, SQL Server change
@@ -99,6 +106,10 @@ Commands:
   version         print the version
 
 Flags (every command):
+  --config FILE   settings file; default $MIGRATE_CONFIG, or migrate.toml
+                  when it exists. A flag beats its environment variable,
+                  which beats the file
+  --env NAME      apply the file's [env.NAME]; default $MIGRATE_ENV
   --database URL  database URL; default $DATABASE_URL
                   postgres://user:pass@host:5432/db?sslmode=disable
                   mysql://user:pass@host:3306/db  (MySQL and MariaDB)
@@ -165,16 +176,15 @@ func run(ctx context.Context, opts Options, args []string, stdout io.Writer) err
 		return nil
 	}
 
-	g := globals{
-		database: os.Getenv("DATABASE_URL"),
-		dir:      envOr("MIGRATIONS_DIR", "migrations"),
-		table:    os.Getenv("MIGRATIONS_TABLE"),
-	}
+	g := globals{dir: "migrations"}
+	var configPath, env string
 	fset := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	fset.SetOutput(io.Discard)
-	fset.StringVar(&g.database, "database", g.database, "")
+	fset.StringVar(&configPath, "config", "", "")
+	fset.StringVar(&env, "env", "", "")
+	fset.StringVar(&g.database, "database", "", "")
 	fset.StringVar(&g.dir, "dir", g.dir, "")
-	fset.StringVar(&g.table, "table", g.table, "")
+	fset.StringVar(&g.table, "table", "", "")
 	switch cmd {
 	case "up", "rollback":
 		fset.IntVar(&g.step, "step", 0, "")
@@ -183,11 +193,13 @@ func run(ctx context.Context, opts Options, args []string, stdout io.Writer) err
 		fset.Int64Var(&g.from, "from", 0, "")
 		fset.Int64Var(&g.upTo, "to", 0, "")
 		fset.StringVar(&g.dialect, "dialect", "", "")
+	case "lint":
+		fset.StringVar(&g.dialect, "dialect", "", "")
 	case "reset", "refresh", "fresh":
 		fset.BoolVar(&g.force, "force", false, "")
 	case "sync":
-		fset.StringVar(&g.source, "source", os.Getenv("SYNC_SOURCE_URL"), "")
-		fset.StringVar(&g.target, "target", os.Getenv("SYNC_TARGET_URL"), "")
+		fset.StringVar(&g.source, "source", "", "")
+		fset.StringVar(&g.target, "target", "", "")
 		fset.StringVar(&g.tables, "tables", "", "")
 		fset.StringVar(&g.job, "job", datasync.DefaultJob, "")
 		fset.IntVar(&g.batch, "batch", datasync.DefaultBatch, "")
@@ -206,7 +218,7 @@ func run(ctx context.Context, opts Options, args []string, stdout io.Writer) err
 	case "diff":
 		fset.StringVar(&g.schema, "schema", "", "")
 		fset.StringVar(&g.to, "to", "", "")
-		fset.StringVar(&g.devURL, "dev-url", os.Getenv("DEV_DATABASE_URL"), "")
+		fset.StringVar(&g.devURL, "dev-url", "", "")
 	}
 	var rest []string
 	for {
@@ -222,6 +234,11 @@ func run(ctx context.Context, opts Options, args []string, stdout io.Writer) err
 		}
 		rest = append(rest, args[0])
 		args = args[1:]
+	}
+	set := map[string]bool{}
+	fset.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	if err := applyConfig(&g, set, configPath, env); err != nil {
+		return err
 	}
 
 	if g.step < 0 {
@@ -252,6 +269,9 @@ func run(ctx context.Context, opts Options, args []string, stdout io.Writer) err
 	}
 	if cmd == "script" {
 		return runScript(opts, g, stdout)
+	}
+	if cmd == "lint" {
+		return runLint(opts, g, stdout)
 	}
 
 	var action func(*migrate.Migrator) error
@@ -334,17 +354,62 @@ func dryRun(stdout io.Writer, dir migrate.Direction, plan func(*migrate.Migrator
 	}
 }
 
-func runScript(opts Options, g globals, stdout io.Writer) error {
+// offlineDialect is the dialect --dialect names, or else the scheme of
+// --database, for commands that read no database.
+func offlineDialect(g globals, cmd string) (migrate.Dialect, error) {
 	name := g.database
 	if g.dialect != "" {
 		name = g.dialect + "://"
 	}
 	if name == "" {
-		return usageError{"script needs --dialect NAME or a database URL to know which SQL to write"}
+		return nil, usageError{cmd + " needs --dialect NAME or a database URL to know which SQL it is"}
 	}
-	dialect, err := dburl.Dialect(name)
+	d, err := dburl.Dialect(name)
 	if err != nil {
-		return usageError{err.Error()}
+		return nil, usageError{err.Error()}
+	}
+	return d, nil
+}
+
+func runLint(opts Options, g globals, stdout io.Writer) error {
+	dialect, err := offlineDialect(g, "lint")
+	if err != nil {
+		return err
+	}
+	var problems []migrate.Problem
+	if opts.FS != nil {
+		problems, err = migrate.LintFS(opts.FS, dialect)
+	} else {
+		problems, err = migrate.LintFS(os.DirFS(g.dir), dialect)
+	}
+	if err != nil {
+		return err
+	}
+	errs := 0
+	for _, p := range problems {
+		fmt.Fprintln(stdout, p)
+		if p.Severity == migrate.SeverityError {
+			errs++
+		}
+	}
+	plural := func(n int, w string) string {
+		if n == 1 {
+			return "1 " + w
+		}
+		return fmt.Sprintf("%d %ss", n, w)
+	}
+	summary := fmt.Sprintf("%s, %s", plural(errs, "error"), plural(len(problems)-errs, "warning"))
+	if errs > 0 {
+		return errors.New(summary)
+	}
+	fmt.Fprintln(stdout, summary)
+	return nil
+}
+
+func runScript(opts Options, g globals, stdout io.Writer) error {
+	dialect, err := offlineDialect(g, "script")
+	if err != nil {
+		return err
 	}
 	if g.upTo != 0 && g.upTo <= g.from {
 		return usageError{"--to must be after --from"}
@@ -551,13 +616,6 @@ func validate(ctx context.Context, m *migrate.Migrator, w io.Writer) error {
 	return nil
 }
 
-func envOr(key, def string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
-	}
-	return def
-}
-
 func version() string {
 	if Version != "" {
 		return Version
@@ -676,4 +734,49 @@ func printSyncStatus(w io.Writer, st datasync.JobStatus) {
 	if st.Following {
 		fmt.Fprintf(w, "  %-*s  %d changed rows applied, at %s, %s\n", width, "changes", st.Changes, st.Position, st.ChangesUpdated.Format(time.RFC3339))
 	}
+}
+
+// applyConfig fills every flag the command line left unset from its
+// environment variable, then the config file, then the built-in default.
+func applyConfig(g *globals, set map[string]bool, path, env string) error {
+	c, err := loadConfig(path, env)
+	if err != nil {
+		return err
+	}
+	str := func(flagName string, dst *string, envVar, fromFile string) {
+		if set[flagName] {
+			return
+		}
+		if v := os.Getenv(envVar); envVar != "" && v != "" {
+			*dst = v
+		} else if fromFile != "" {
+			*dst = fromFile
+		}
+	}
+	str("database", &g.database, "DATABASE_URL", c.Database)
+	str("dir", &g.dir, "MIGRATIONS_DIR", c.Dir)
+	str("table", &g.table, "MIGRATIONS_TABLE", c.Table)
+	str("dev-url", &g.devURL, "DEV_DATABASE_URL", c.DevURL)
+	str("dialect", &g.dialect, "", c.Dialect)
+
+	s := c.sync[g.job]
+	str("source", &g.source, "SYNC_SOURCE_URL", s.Source)
+	str("target", &g.target, "SYNC_TARGET_URL", s.Target)
+	str("tables", &g.tables, "", strings.Join(s.Tables, ","))
+	str("names", &g.names, "", s.Names)
+	if !set["batch"] && s.Batch > 0 {
+		g.batch = s.Batch
+	}
+	if !set["once"] {
+		g.once = g.once || s.Once
+	}
+	if !set["copy-only"] {
+		g.copyOnly = g.copyOnly || s.CopyOnly
+	}
+	for col, typ := range s.Types {
+		if _, ok := g.types[col]; !ok && g.types != nil {
+			g.types[col] = typ
+		}
+	}
+	return nil
 }

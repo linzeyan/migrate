@@ -103,6 +103,70 @@ Every command takes `--database`, `--dir` (default `migrations`, or
 `$MIGRATIONS_DIR`) and `--table` (default `schema_migrations`, or
 `$MIGRATIONS_TABLE`).
 
+### Keep the settings in migrate.toml
+
+Put a `migrate.toml` next to your migrations and the commands need no flags.
+[`examples/migrate.toml`](examples/migrate.toml) has every key:
+
+```toml
+database = "postgres://app:${DB_PASSWORD}@localhost:5432/app?sslmode=disable"
+dir = "migrations"
+
+[env.prod]
+database = "postgres://app:${PROD_DB_PASSWORD}@db.internal:5432/app?sslmode=require"
+
+[sync.default]
+source = "mysql://repl:${SOURCE_PASSWORD}@mysql.internal:3306/shop"
+target = "postgres://app:${DB_PASSWORD}@localhost:5432/shop_copy"
+tables = ["users", "orders"]
+
+[sync.default.types]
+"users.age" = "smallint"
+```
+
+```sh
+migrate up                      # database and dir from migrate.toml
+migrate --env prod up           # or MIGRATE_ENV=prod: [env.prod] over the top level
+migrate sync --once             # [sync.default]; --job reports reads [sync.reports]
+migrate status --config ci.toml # another file; or MIGRATE_CONFIG=ci.toml
+```
+
+A flag beats its environment variable (`DATABASE_URL`, `SYNC_SOURCE_URL`,
+…), which beats `[env.NAME]`, which beats the top level of the file.
+`${NAME}` is replaced with the environment variable `NAME`, so passwords stay
+out of the file; an unset variable is an error, and so is a key migrate does
+not know. `dir` is relative to the file.
+
+### Checked before it runs
+
+`up`, `rollback`, `redo`, `reset`, `refresh`, `fresh`, `--dry-run` and
+`script` check the migrations they are about to run before running any of
+them, and refuse when one has an error:
+
+```text
+migrate: migrations not run, fix these first:
+  20261208120000_add_index.sql: up statement 1: error: CREATE INDEX CONCURRENTLY cannot run inside a transaction; mark the section "-- +migrate NoTransaction"
+```
+
+`migrate lint` runs the same checks on every file without a database, for
+CI; it exits 1 on errors and also warns about files without a Down section:
+
+```sh
+migrate lint --dialect postgres   # or take the dialect from --database / migrate.toml
+```
+
+| Check | Engines |
+|---|---|
+| File names, duplicate versions, directives, a quote or comment left open | all |
+| Parentheses that do not match | all |
+| Client commands that are not SQL: `DELIMITER`, psql `\c`, sqlcmd `:setvar` | MySQL, PostgreSQL, SQL Server |
+| `COMMIT`, `ROLLBACK`, `BEGIN`, `START TRANSACTION` in a section that runs in a transaction | all but SQL Server, where they nest |
+| `CREATE INDEX CONCURRENTLY`, `VACUUM`, `CREATE DATABASE`, `ALTER SYSTEM` … outside a `NoTransaction` section | PostgreSQL, SQL Server, SQLite |
+| `PRAGMA foreign_keys` inside a transaction, where it does nothing (warning) | SQLite |
+
+It is not a SQL parser: a misspelled keyword or a missing table is still
+found by the database, when the migration runs.
+
 ### What happens when a migration fails
 
 ```text
