@@ -1,4 +1,4 @@
-# migrate
+# <img src="site/migrate.svg" width="36" height="36" alt=""> migrate
 
 Versioned SQL migrations for Go: a library you embed and a CLI you run.
 It borrows the parts of Laravel and EF Core migrations that make day-to-day
@@ -26,7 +26,16 @@ accepts `CHECK` constraints but ignores them unless
 
 ```sh
 go install github.com/linzeyan/migrate/cmd/migrate@latest
+
+brew install linzeyan/tools/migrate            # macOS, Linux
+
+scoop bucket add linzeyan https://github.com/linzeyan/homebrew-tools
+scoop install linzeyan/migrate                 # Windows
 ```
+
+Or download a single binary for macOS, Linux or Windows from the
+[latest release](https://github.com/linzeyan/migrate/releases/latest).
+Site: <https://linzeyan.github.io/migrate/>.
 
 ## Write a migration
 

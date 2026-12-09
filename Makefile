@@ -8,7 +8,7 @@ SHELL     := /bin/bash
 OUT       := build
 VERSION   ?=
 RUN       := mise exec --
-PLATFORMS := darwin/arm64 darwin/amd64 linux/amd64 linux/arm64 windows/amd64
+PLATFORMS := darwin/arm64 darwin/amd64 linux/amd64 linux/arm64 windows/amd64 windows/arm64
 
 .DEFAULT_GOAL := help
 .PHONY: help setup build test lint fmt check clean release

@@ -1,0 +1,385 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>migrate — versioned SQL migrations for Go</title>
+<meta name="description" content="A Go library and CLI for versioned SQL migrations: batches you can roll back, no dirty state, Go migrations and migrations generated from a schema diff.">
+<link rel="icon" href="migrate.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..100,400..800&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+:root {
+  --paper: #EEF1F4;
+  --ink: #17202A;
+  --muted: #4A5866;
+  --rule: #C3CDD6;
+  --code: #E1E7EC;
+  --layer-old: #C9D6DF;
+  --layer-new: #A9BFD0;
+  --pending: #E0A100;
+  --pending-bg: #F6E6B4;
+  --link: #2B5576;
+  --display: "Archivo", system-ui, sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #10171E;
+    --ink: #E4EAF0;
+    --muted: #9AA8B5;
+    --rule: #2A3642;
+    --code: #0A0F14;
+    --layer-old: #243444;
+    --layer-new: #33495E;
+    --pending-bg: #3A2F10;
+    --link: #8DB4D6;
+  }
+}
+*, *::before, *::after { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font: 400 1.0625rem/1.55 var(--display);
+  font-variation-settings: "wdth" 100;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+a { color: var(--link); text-underline-offset: 0.18em; }
+a:hover { text-decoration-thickness: 2px; }
+:focus-visible { outline: 2px solid var(--link); outline-offset: 3px; border-radius: 3px; }
+code, pre, kbd { font-family: var(--mono); font-size: 0.875rem; }
+p code, li code, td code { background: var(--code); padding: 0.1em 0.35em; border-radius: 4px; overflow-wrap: anywhere; }
+pre {
+  margin: 0;
+  background: var(--code);
+  border-radius: 8px;
+  padding: 1rem 1.15rem;
+  overflow-x: auto;
+  line-height: 1.6;
+}
+.wrap { max-width: 68rem; margin: 0 auto; padding: 0 1.25rem; }
+
+header.top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem 1rem; padding: 1.25rem 0; }
+.brand { display: flex; align-items: center; gap: 0.6rem; font: 700 1.25rem var(--display); color: var(--ink); text-decoration: none; }
+.brand img { width: 32px; height: 32px; border-radius: 7px; outline: 1px solid oklch(0 0 0 / 0.1); outline-offset: -1px; }
+@media (prefers-color-scheme: dark) { .brand img { outline-color: oklch(1 0 0 / 0.1); } }
+nav ul { display: flex; flex-wrap: wrap; gap: 0.25rem 1.25rem; list-style: none; margin: 0; padding: 0; }
+nav a { color: var(--muted); text-decoration: none; font-weight: 500; padding: 0.5rem 0; display: inline-block; }
+nav a:hover { color: var(--ink); }
+
+.hero { display: grid; grid-template-columns: 1.05fr 1fr; gap: 3rem; align-items: center; padding: 3.5rem 0 4.5rem; }
+.eyebrow { font: 500 0.8125rem var(--mono); color: var(--muted); letter-spacing: 0.04em; margin: 0 0 1rem; }
+h1 {
+  font-family: var(--display);
+  font-variation-settings: "wdth" 62;
+  font-weight: 800;
+  font-size: clamp(2.9rem, 7.2vw, 5.6rem);
+  line-height: 0.9;
+  letter-spacing: 0.005em;
+  text-transform: uppercase;
+  margin: 0 0 1.5rem;
+  text-wrap: balance;
+}
+.lede { font-size: 1.1875rem; max-width: 34rem; margin: 0 0 2rem; color: var(--ink); text-wrap: pretty; }
+.install-line { display: flex; align-items: stretch; max-width: 34rem; border: 1px solid var(--rule); border-radius: 8px; background: var(--code); }
+.install-line code { flex: 1; padding: 0.8rem 1rem; overflow-x: auto; white-space: nowrap; font-size: 0.8125rem; }
+.install-line button {
+  font: 500 0.8125rem var(--display);
+  min-width: 5.5rem; min-height: 44px;
+  border: 0; border-left: 1px solid var(--rule); border-radius: 0 7px 7px 0;
+  background: transparent; color: var(--ink); cursor: pointer;
+  transition: background-color 150ms ease, transform 100ms ease;
+}
+.install-line button:hover { background: var(--rule); }
+.install-line button:active { transform: scale(0.96); }
+.hero .more { margin: 0.9rem 0 0; font-size: 0.9375rem; color: var(--muted); }
+
+.strata { margin: 0; font-family: var(--mono); font-size: 0.8125rem; }
+.layer { display: grid; grid-template-columns: 5.25rem 1fr; border-radius: 8px; margin-top: 0.5rem; }
+.layer > .tag {
+  font: 600 0.75rem var(--display); font-variation-settings: "wdth" 75;
+  text-transform: uppercase; letter-spacing: 0.06em;
+  padding: 0.85rem 0 0 0.85rem; color: var(--ink);
+}
+.layer ol { list-style: none; margin: 0; padding: 0.55rem 0.85rem 0.55rem 0; }
+.layer li { display: grid; grid-template-columns: 9.6rem 1fr; gap: 0.5rem; padding: 0.3rem 0; font-variant-numeric: tabular-nums; }
+.layer li span:first-child { color: var(--ink); opacity: 0.85; }
+.layer.pending { border: 1.5px dashed var(--pending); background: var(--pending-bg); }
+.layer.b2 { background: var(--layer-new); }
+.layer.b1 { background: var(--layer-old); }
+.strata figcaption { display: flex; justify-content: space-between; gap: 1rem; font: 400 0.8125rem var(--display); color: var(--muted); margin-top: 0.85rem; }
+.strata figcaption code { background: none; padding: 0; color: var(--ink); }
+
+@media (prefers-reduced-motion: no-preference) {
+  .layer { animation: settle 520ms cubic-bezier(0.2, 0.8, 0.2, 1) both; }
+  .layer.b1 { animation-delay: 80ms; }
+  .layer.b2 { animation-delay: 220ms; }
+  .layer.pending { animation-delay: 420ms; }
+  .strata { display: flex; flex-direction: column; }
+  @keyframes settle { from { opacity: 0; transform: translateY(-14px); } }
+}
+
+section { padding: 3.5rem 0; border-top: 1px solid var(--rule); }
+h2 {
+  font-family: var(--display);
+  font-variation-settings: "wdth" 72;
+  font-weight: 750;
+  font-size: clamp(1.75rem, 3.4vw, 2.4rem);
+  line-height: 1.05;
+  text-transform: uppercase;
+  letter-spacing: 0.01em;
+  margin: 0 0 1rem;
+  text-wrap: balance;
+}
+h3 { font-size: 1.0625rem; font-weight: 650; margin: 0 0 0.5rem; }
+.split { display: grid; grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr); gap: 2.5rem; align-items: start; }
+.split > div > p:first-child { margin-top: 0; }
+.prose p, .prose li { max-width: 36rem; text-wrap: pretty; }
+.prose ul { padding-left: 1.1rem; }
+.prose li + li { margin-top: 0.4rem; }
+.stack > * + * { margin-top: 1rem; }
+
+.installs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.25rem 2rem; margin-top: 1.5rem; }
+.installs h3 { margin-bottom: 0.4rem; }
+.installs p { margin: 0.5rem 0 0; color: var(--muted); font-size: 0.9375rem; }
+
+table { width: 100%; border-collapse: collapse; font-size: 0.9375rem; }
+th, td { text-align: left; padding: 0.6rem 0.75rem; border-bottom: 1px solid var(--rule); vertical-align: top; }
+th { font-weight: 650; }
+thead th { font: 600 0.75rem var(--display); text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+.yes { font-weight: 600; }
+.no { color: var(--muted); }
+.scroll { overflow-x: auto; }
+.notes { color: var(--muted); font-size: 0.9375rem; max-width: 46rem; }
+
+.cmds td:first-child { white-space: nowrap; }
+.cmds code { background: none; padding: 0; }
+
+footer { border-top: 1px solid var(--rule); padding: 2rem 0 3rem; color: var(--muted); font-size: 0.9375rem; display: flex; flex-wrap: wrap; gap: 0.5rem 1.5rem; justify-content: space-between; }
+
+@media (max-width: 860px) {
+  .hero, .split { grid-template-columns: minmax(0, 1fr); gap: 2rem; }
+  .hero { padding-top: 2rem; }
+  .installs { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 600px) {
+  nav { width: 100%; }
+  nav ul { gap: 0 1rem; }
+}
+@media (max-width: 480px) {
+  .layer { grid-template-columns: 4.25rem 1fr; }
+  .layer li { grid-template-columns: minmax(0, 1fr); gap: 0; }
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <a class="brand" href="./"><img src="migrate.svg" alt="" width="32" height="32">migrate</a>
+    <nav aria-label="Sections">
+      <ul>
+        <li><a href="#install">Install</a></li>
+        <li><a href="#files">Files</a></li>
+        <li><a href="#commands">Commands</a></li>
+        <li><a href="#databases">Databases</a></li>
+        <li><a href="#library">Library</a></li>
+        <li><a href="https://github.com/linzeyan/migrate">GitHub</a></li>
+      </ul>
+    </nav>
+  </header>
+
+  <main>
+    <div class="hero">
+      <div>
+        <p class="eyebrow">Go library + CLI</p>
+        <h1>Every schema change, in the order it ran</h1>
+        <p class="lede">Versioned SQL migrations for Go. Each <code>up</code> is a batch you can roll back, a failed migration leaves no dirty state behind, and <code>diff</code> writes the next migration for you.</p>
+        <div class="install-line">
+          <code id="install-cmd">go install github.com/linzeyan/migrate/cmd/migrate@latest</code>
+          <button type="button" data-copy="install-cmd">Copy</button>
+        </div>
+        <p class="more">Or use <a href="#install">Homebrew, Scoop or a release binary</a>.</p>
+      </div>
+
+      <figure class="strata" aria-label="migrate status shown as layers: two migrations in batch 1, one in batch 2, one pending">
+        <div class="layer pending">
+          <span class="tag">Pending</span>
+          <ol><li><span>20261208120000</span><span>add_comments</span></li></ol>
+        </div>
+        <div class="layer b2">
+          <span class="tag">Batch 2</span>
+          <ol><li><span>20261203101500</span><span>add_posts</span></li></ol>
+        </div>
+        <div class="layer b1">
+          <span class="tag">Batch 1</span>
+          <ol>
+            <li><span>20261202080000</span><span>add_tags</span></li>
+            <li><span>20261201090000</span><span>create_users</span></li>
+          </ol>
+        </div>
+        <figcaption><span><code>migrate up</code> lays down the next batch</span><span><code>migrate rollback</code> lifts it off</span></figcaption>
+      </figure>
+    </div>
+
+    <section id="install" aria-labelledby="install-h">
+      <h2 id="install-h">Install</h2>
+      <div class="installs">
+        <div>
+          <h3>Go</h3>
+          <pre><code>go install github.com/linzeyan/migrate/cmd/migrate@latest</code></pre>
+        </div>
+        <div>
+          <h3>Homebrew (macOS, Linux)</h3>
+          <pre><code>brew install linzeyan/tools/migrate</code></pre>
+        </div>
+        <div>
+          <h3>Scoop (Windows)</h3>
+          <pre><code>scoop bucket add linzeyan https://github.com/linzeyan/homebrew-tools
+scoop install linzeyan/migrate</code></pre>
+        </div>
+        <div>
+          <h3>Binary</h3>
+          <p>Single files for macOS, Linux and Windows on the <a href="https://github.com/linzeyan/migrate/releases/latest">latest release</a>. Download, rename to <code>migrate</code>, put it on your <code>PATH</code>.</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="files" aria-labelledby="files-h">
+      <div class="split">
+        <div class="prose">
+          <h2 id="files-h">One file per change</h2>
+          <p><code>migrate make create_users</code> creates <code>migrations/20261208120000_create_users.sql</code>. The version is the UTC time the file was made, so two branches never pick the same number.</p>
+          <ul>
+            <li>Each migration runs in one transaction. Mark a section <code>-- +migrate NoTransaction</code> for statements that cannot, like <code>CREATE INDEX CONCURRENTLY</code>.</li>
+            <li>Semicolons inside strings, comments and <code>$$</code> bodies don't split a statement. Trigger bodies go between <code>StatementBegin</code> and <code>StatementEnd</code>.</li>
+            <li>A file without a Down section can't be rolled back, and <code>rollback</code> says so before touching anything.</li>
+          </ul>
+        </div>
+        <pre><code>-- +migrate Up
+CREATE TABLE users (
+    id    BIGSERIAL PRIMARY KEY,
+    email TEXT NOT NULL UNIQUE
+);
+
+-- +migrate Down
+DROP TABLE users;</code></pre>
+      </div>
+    </section>
+
+    <section id="commands" aria-labelledby="commands-h">
+      <h2 id="commands-h">Commands</h2>
+      <div class="split">
+        <div class="scroll">
+          <table class="cmds">
+            <thead><tr><th scope="col">Command</th><th scope="col">What it does</th></tr></thead>
+            <tbody>
+              <tr><td><code>migrate up</code></td><td>Apply everything pending as one batch</td></tr>
+              <tr><td><code>migrate status</code></td><td>What ran, in which batch, what is pending</td></tr>
+              <tr><td><code>migrate rollback</code></td><td>Revert the last batch (<code>--step N</code> for N migrations)</td></tr>
+              <tr><td><code>migrate redo</code></td><td>Revert and re-apply the last migration</td></tr>
+              <tr><td><code>migrate validate</code></td><td>Exit 1 if an applied file changed or is gone</td></tr>
+              <tr><td><code>migrate fresh --force</code></td><td>Drop every table, then up</td></tr>
+            </tbody>
+          </table>
+          <p class="notes">The database comes from <code>DATABASE_URL</code> or <code>--database</code>, e.g. <code>postgres://app:secret@localhost:5432/app</code>, <code>mysql://…</code>, <code>sqlserver://…</code>, <code>sqlite://app.db</code>.</p>
+        </div>
+        <div class="stack">
+          <pre><code>$ migrate status
+VERSION         NAME          STATE                   BATCH  APPLIED AT
+20261201090000  create_users  applied                 1      2026-12-01 17:00:02
+20261202080000  add_tags      pending (out of order)
+20261203101500  add_posts     applied (modified)      2      2026-12-03 18:15:40
+20261208120000  add_comments  pending
+
+2 applied, 2 pending</code></pre>
+          <pre><code>$ migrate up
+migrate: up 20261208120000_add_comments: statement 2 of 3: ERROR: relation "post" does not exist (SQLSTATE 42P01)
+  ALTER TABLE post ADD COLUMN comment_count INT NOT NULL DEFAULT 0;</code></pre>
+          <p class="notes">The failed migration's transaction is rolled back and nothing is recorded. Fix the file and run <code>migrate up</code> again: there is no dirty flag and no <code>force</code>.</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="diff" aria-labelledby="diff-h">
+      <div class="split">
+        <div class="prose">
+          <h2 id="diff-h">Let diff write it</h2>
+          <p>Keep the schema you want in a SQL file, or change a dev database by hand. <code>migrate diff</code> replays your migrations in a scratch schema and writes the Up and Down that get from there to your target.</p>
+          <p>Review the file before you commit it. A diff knows structure, not intent: a renamed column shows up as a drop and an add.</p>
+        </div>
+        <pre><code>$ migrate diff add_posts --schema schema.sql \
+    --dev-url postgres://localhost:5433/dev
+created migrations/20261209100000_add_posts.sql</code></pre>
+      </div>
+    </section>
+
+    <section id="databases" aria-labelledby="databases-h">
+      <h2 id="databases-h">Databases</h2>
+      <div class="scroll">
+        <table>
+          <thead>
+            <tr><th scope="col">Database</th><th scope="col">URL scheme</th><th scope="col">Failed migration rolled back</th><th scope="col"><code>diff</code></th></tr>
+          </thead>
+          <tbody>
+            <tr><th scope="row">PostgreSQL</th><td><code>postgres://</code></td><td class="yes">Fully</td><td class="yes">Yes</td></tr>
+            <tr><th scope="row">CockroachDB</th><td><code>cockroachdb://</code></td><td>DML only, or fully with <code>autocommit_before_ddl=false</code></td><td class="yes">Yes</td></tr>
+            <tr><th scope="row">MySQL, MariaDB</th><td><code>mysql://</code></td><td>DML only</td><td class="yes">Yes</td></tr>
+            <tr><th scope="row">TiDB</th><td><code>tidb://</code></td><td>DML only</td><td class="yes">Yes</td></tr>
+            <tr><th scope="row">SQL Server</th><td><code>sqlserver://</code></td><td class="yes">Fully</td><td class="no">No</td></tr>
+            <tr><th scope="row">SQLite</th><td><code>sqlite://</code></td><td class="yes">Fully</td><td class="yes">Yes</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="notes">MySQL-family engines commit DDL as it runs; when a migration fails half way, the error lists the statements that may already be applied.</p>
+    </section>
+
+    <section id="library" aria-labelledby="library-h">
+      <div class="split">
+        <div class="prose">
+          <h2 id="library-h">Use it from Go</h2>
+          <p>Embed the files and migrate on start-up. A malformed file is reported by <code>New</code>, before the database is touched, and two replicas starting at once take turns on a lock.</p>
+          <p>Migrations written in Go share versions, batches and the history table with the SQL files. Build your own CLI with <code>cli.Main</code> to run them.</p>
+          <p><a href="https://pkg.go.dev/github.com/linzeyan/migrate">API reference on pkg.go.dev</a></p>
+        </div>
+        <pre><code>//go:embed migrations/*.sql
+var files embed.FS
+
+sub, _ := fs.Sub(files, "migrations")
+m, err := migrate.New(db, migrate.Postgres, sub,
+    migrate.Config{Log: os.Stdout})
+if err != nil {
+    log.Fatal(err)
+}
+if _, err := m.Up(ctx, 0); err != nil {
+    log.Fatal(err)
+}</code></pre>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <span>migrate is open source under Apache-2.0.</span>
+    <a href="https://github.com/linzeyan/migrate">github.com/linzeyan/migrate</a>
+  </footer>
+</div>
+<script>
+document.querySelectorAll("[data-copy]").forEach(function (button) {
+  button.addEventListener("click", function () {
+    var text = document.getElementById(button.dataset.copy).textContent;
+    navigator.clipboard.writeText(text).then(function () {
+      button.textContent = "Copied";
+      setTimeout(function () { button.textContent = "Copy"; }, 1600);
+    }, function () {
+      getSelection().selectAllChildren(document.getElementById(button.dataset.copy));
+      button.textContent = "Selected";
+    });
+  });
+});
+</script>
+</body>
+</html>

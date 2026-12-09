@@ -1,0 +1,38 @@
+name: Release
+
+# One tag per push: GitHub sends no tag events when more than three tags arrive at once.
+#   git tag v0.1.0 && git push origin refs/tags/v0.1.0
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: jdx/mise-action@v5
+      - run: make release VERSION="${GITHUB_REF_NAME#v}"
+      - run: cd build/dist && sha256sum migrate-* >"migrate-${GITHUB_REF_NAME#v}-checksums.txt"
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flags=()
+          [[ $GITHUB_REF_NAME == *-* ]] && flags+=(--prerelease)
+          gh release create "$GITHUB_REF_NAME" build/dist/* --verify-tag --title "$GITHUB_REF_NAME" --generate-notes "${flags[@]}"

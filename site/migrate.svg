@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="migrate">
+  <rect width="64" height="64" rx="14" fill="#17202A"/>
+  <rect x="13" y="13" width="26" height="9" rx="2" fill="#E0A100"/>
+  <rect x="13" y="27.5" width="38" height="9" rx="2" fill="#DCE5EC"/>
+  <rect x="13" y="42" width="38" height="9" rx="2" fill="#7F9BB3"/>
+</svg>
