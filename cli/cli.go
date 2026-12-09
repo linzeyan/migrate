@@ -57,10 +57,16 @@ Commands:
                     --to URL        desired schema from a live database
                     --dev-url URL   empty scratch database of the same engine;
                                     default $DEV_DATABASE_URL, not needed for SQLite
-                  postgres, mysql/mariadb and sqlite only
-  up              apply pending migrations          [--step N]
+                  every engine except SQL Server
+  up              apply pending migrations          [--step N] [--dry-run]
   status          list applied, pending and missing migrations
-  rollback        revert the last batch              [--step N]
+  rollback        revert the last batch              [--step N] [--dry-run]
+                    --dry-run       print the SQL instead of running it
+  script          print the SQL that applies migrations, for a DBA to run
+                    --from V        start after version V (default: the first)
+                    --to V          stop at version V (default: the last)
+                    --dialect NAME  postgres, cockroachdb, mysql, mariadb, tidb,
+                                    sqlserver or sqlite; default from --database
   redo            revert and re-apply the last migration
   reset           revert every migration             --force
   refresh         reset, then apply everything       --force
@@ -72,6 +78,7 @@ Flags (every command):
   --database URL  database URL; default $DATABASE_URL
                   postgres://user:pass@host:5432/db?sslmode=disable
                   mysql://user:pass@host:3306/db  (MySQL and MariaDB)
+                  cockroachdb://…, tidb://…       (as postgres://, mysql://)
                   sqlserver://user:pass@host:1433?database=db
                   sqlite:///absolute/path.db, sqlite://relative.db
   --dir DIR       migrations directory; default $MIGRATIONS_DIR or "migrations"
@@ -110,8 +117,10 @@ func Run(ctx context.Context, opts Options, args []string, stdout, stderr io.Wri
 type globals struct {
 	database, dir, table string
 	step                 int
-	force                bool
+	force, dryRun        bool
 	schema, to, devURL   string
+	from, upTo           int64
+	dialect              string
 }
 
 func run(ctx context.Context, opts Options, args []string, stdout io.Writer) error {
@@ -140,6 +149,11 @@ func run(ctx context.Context, opts Options, args []string, stdout io.Writer) err
 	switch cmd {
 	case "up", "rollback":
 		fset.IntVar(&g.step, "step", 0, "")
+		fset.BoolVar(&g.dryRun, "dry-run", false, "")
+	case "script":
+		fset.Int64Var(&g.from, "from", 0, "")
+		fset.Int64Var(&g.upTo, "to", 0, "")
+		fset.StringVar(&g.dialect, "dialect", "", "")
 	case "reset", "refresh", "fresh":
 		fset.BoolVar(&g.force, "force", false, "")
 	case "diff":
@@ -186,16 +200,26 @@ func run(ctx context.Context, opts Options, args []string, stdout io.Writer) err
 	if len(rest) > 0 {
 		return usageError{fmt.Sprintf("unexpected argument %q", rest[0])}
 	}
+	if cmd == "script" {
+		return runScript(opts, g, stdout)
+	}
 
 	var action func(*migrate.Migrator) error
-	switch cmd {
-	case "up":
+	switch {
+	case cmd == "up" && g.dryRun:
+		action = dryRun(stdout, migrate.DirUp, func(m *migrate.Migrator) ([]*migrate.Migration, error) { return m.PlanUp(ctx, g.step) })
+	case cmd == "rollback" && g.dryRun:
+		action = dryRun(stdout, migrate.DirDown, func(m *migrate.Migrator) ([]*migrate.Migration, error) { return m.PlanRollback(ctx, g.step) })
+	}
+	switch {
+	case action != nil:
+	case cmd == "up":
 		action = results(stdout, "nothing to migrate", func(m *migrate.Migrator) ([]migrate.Result, error) { return m.Up(ctx, g.step) })
-	case "rollback":
+	case cmd == "rollback":
 		action = results(stdout, "nothing to roll back", func(m *migrate.Migrator) ([]migrate.Result, error) { return m.Rollback(ctx, g.step) })
-	case "redo":
+	case cmd == "redo":
 		action = results(stdout, "nothing to redo", func(m *migrate.Migrator) ([]migrate.Result, error) { return m.Redo(ctx) })
-	case "reset", "refresh", "fresh":
+	case cmd == "reset" || cmd == "refresh" || cmd == "fresh":
 		if !g.force {
 			return usageError{cmd + " destroys data; rerun with --force"}
 		}
@@ -205,9 +229,9 @@ func run(ctx context.Context, opts Options, args []string, stdout io.Writer) err
 			"fresh":   func(m *migrate.Migrator) ([]migrate.Result, error) { return m.Fresh(ctx) },
 		}[cmd]
 		action = results(stdout, "nothing to do", f)
-	case "status":
+	case cmd == "status":
 		action = func(m *migrate.Migrator) error { return printStatus(ctx, m, stdout) }
-	case "validate":
+	case cmd == "validate":
 		action = func(m *migrate.Migrator) error { return validate(ctx, m, stdout) }
 	default:
 		return usageError{fmt.Sprintf("unknown command %q", cmd)}
@@ -226,7 +250,7 @@ func run(ctx context.Context, opts Options, args []string, stdout io.Writer) err
 		return err
 	}
 	logTo := stdout
-	if cmd == "status" || cmd == "validate" {
+	if cmd == "status" || cmd == "validate" || g.dryRun {
 		logTo = nil
 	}
 	m, err := migrate.New(db, dialect, src, migrate.Config{Table: g.table, Log: logTo, Go: opts.Go})
@@ -244,6 +268,59 @@ func results(stdout io.Writer, empty string, f func(*migrate.Migrator) ([]migrat
 		}
 		return err
 	}
+}
+
+func dryRun(stdout io.Writer, dir migrate.Direction, plan func(*migrate.Migrator) ([]*migrate.Migration, error)) func(*migrate.Migrator) error {
+	return func(m *migrate.Migrator) error {
+		migs, err := plan(m)
+		if err != nil {
+			return err
+		}
+		if len(migs) == 0 {
+			fmt.Fprintln(stdout, "-- nothing to do")
+			return nil
+		}
+		return m.WriteScript(stdout, migs, dir)
+	}
+}
+
+func runScript(opts Options, g globals, stdout io.Writer) error {
+	name := g.database
+	if g.dialect != "" {
+		name = g.dialect + "://"
+	}
+	if name == "" {
+		return usageError{"script needs --dialect NAME or a database URL to know which SQL to write"}
+	}
+	dialect, err := dburl.Dialect(name)
+	if err != nil {
+		return usageError{err.Error()}
+	}
+	if g.upTo != 0 && g.upTo <= g.from {
+		return usageError{"--to must be after --from"}
+	}
+	src, err := source(opts, g)
+	if err != nil {
+		return err
+	}
+	m, err := migrate.New(nil, dialect, src, migrate.Config{Table: g.table, Go: opts.Go})
+	if err != nil {
+		return err
+	}
+	var migs []*migrate.Migration
+	for _, mig := range m.Migrations() {
+		if mig.Version <= g.from || (g.upTo != 0 && mig.Version > g.upTo) {
+			continue
+		}
+		if mig.Up.Func != nil {
+			return fmt.Errorf("%d_%s is a Go migration; a script cannot include it", mig.Version, mig.Name)
+		}
+		migs = append(migs, mig)
+	}
+	if len(migs) == 0 {
+		return errors.New("no migrations in the requested range")
+	}
+	return m.WriteScript(stdout, migs, migrate.DirUp)
 }
 
 func source(opts Options, g globals) (fs.FS, error) {

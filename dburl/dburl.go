@@ -25,49 +25,59 @@ import (
 //	sqlserver://user:pass@host:1433?database=db         (also mssql://)
 //	sqlite:///absolute/path.db, sqlite://relative.db    (busy_timeout defaults to 10s)
 func Open(url string) (*sql.DB, migrate.Dialect, error) {
-	scheme, rest, ok := strings.Cut(url, ":")
-	if !ok {
-		return nil, nil, fmt.Errorf("database URL has no scheme; expected postgres://… or sqlite://…")
+	d, err := Dialect(url)
+	if err != nil {
+		return nil, nil, err
 	}
-	pgDialects := map[string]migrate.Dialect{
-		"postgres": migrate.Postgres, "postgresql": migrate.Postgres,
-		"cockroachdb": migrate.CockroachDB, "cockroach": migrate.CockroachDB, "crdb": migrate.CockroachDB,
-	}
-	myDialects := map[string]migrate.Dialect{
-		"mysql": migrate.MySQL, "mariadb": migrate.MySQL, "tidb": migrate.TiDB,
-	}
-	if d, ok := pgDialects[strings.ToLower(scheme)]; ok {
+	_, rest, _ := strings.Cut(url, ":")
+	switch d.Family() {
+	case "postgres":
 		db, err := sql.Open("pgx", "postgres:"+rest)
 		return db, d, err
-	}
-	if d, ok := myDialects[strings.ToLower(scheme)]; ok {
+	case "mysql":
 		dsn, err := mysqlDSN(url)
 		if err != nil {
 			return nil, nil, err
 		}
 		db, err := sql.Open("mysql", dsn)
 		return db, d, err
-	}
-	switch strings.ToLower(scheme) {
-	case "sqlserver", "mssql":
+	case "sqlserver":
 		db, err := sql.Open("sqlserver", "sqlserver:"+rest)
-		return db, migrate.SQLServer, err
-	case "sqlite", "sqlite3":
-		path := strings.TrimPrefix(rest, "//")
-		if path == "" {
-			return nil, nil, errors.New("sqlite URL has no path")
-		}
-		if !strings.Contains(path, "busy_timeout") {
-			sep := "?"
-			if strings.Contains(path, "?") {
-				sep = "&"
-			}
-			path += sep + "_pragma=busy_timeout(10000)"
-		}
-		db, err := sql.Open("sqlite", path)
-		return db, migrate.SQLite, err
+		return db, d, err
 	}
-	return nil, nil, fmt.Errorf("unsupported database scheme %q (supported: postgres, cockroachdb, mysql, mariadb, tidb, sqlserver, sqlite)", scheme)
+	path := strings.TrimPrefix(rest, "//")
+	if path == "" {
+		return nil, nil, errors.New("sqlite URL has no path")
+	}
+	if !strings.Contains(path, "busy_timeout") {
+		sep := "?"
+		if strings.Contains(path, "?") {
+			sep = "&"
+		}
+		path += sep + "_pragma=busy_timeout(10000)"
+	}
+	db, err := sql.Open("sqlite", path)
+	return db, d, err
+}
+
+// Dialect returns the migrate.Dialect for a URL's scheme without opening a
+// connection; "postgres://" alone is enough.
+func Dialect(url string) (migrate.Dialect, error) {
+	scheme, _, ok := strings.Cut(url, ":")
+	if !ok {
+		return nil, fmt.Errorf("database URL has no scheme; expected postgres://… or sqlite://…")
+	}
+	d, ok := map[string]migrate.Dialect{
+		"postgres": migrate.Postgres, "postgresql": migrate.Postgres,
+		"cockroachdb": migrate.CockroachDB, "cockroach": migrate.CockroachDB, "crdb": migrate.CockroachDB,
+		"mysql": migrate.MySQL, "mariadb": migrate.MySQL, "tidb": migrate.TiDB,
+		"sqlserver": migrate.SQLServer, "mssql": migrate.SQLServer,
+		"sqlite": migrate.SQLite, "sqlite3": migrate.SQLite,
+	}[strings.ToLower(scheme)]
+	if !ok {
+		return nil, fmt.Errorf("unsupported database scheme %q (supported: postgres, cockroachdb, mysql, mariadb, tidb, sqlserver, sqlite)", scheme)
+	}
+	return d, nil
 }
 
 func mysqlDSN(raw string) (string, error) {

@@ -417,13 +417,7 @@ func (m *Migrator) up(ctx context.Context, conn *sql.Conn, steps int) ([]Result,
 		return nil, err
 	}
 	var res []Result
-	for _, mig := range m.migrations {
-		if steps > 0 && len(res) >= steps {
-			break
-		}
-		if _, ok := applied[mig.Version]; ok {
-			continue
-		}
+	for _, mig := range m.pending(applied, steps) {
 		r, ran, err := m.apply(ctx, conn, mig, DirUp, batch)
 		if err != nil {
 			return res, err
@@ -435,11 +429,42 @@ func (m *Migrator) up(ctx context.Context, conn *sql.Conn, steps int) ([]Result,
 	return res, nil
 }
 
+func (m *Migrator) pending(applied map[int64]record, steps int) []*Migration {
+	var out []*Migration
+	for _, mig := range m.migrations {
+		if steps > 0 && len(out) >= steps {
+			break
+		}
+		if _, ok := applied[mig.Version]; !ok {
+			out = append(out, mig)
+		}
+	}
+	return out
+}
+
 func (m *Migrator) rollback(ctx context.Context, conn *sql.Conn, steps int, all bool) ([]Result, error) {
 	applied, err := m.applied(ctx, conn)
 	if err != nil {
 		return nil, err
 	}
+	targets, err := m.rollbackTargets(applied, steps, all)
+	if err != nil {
+		return nil, err
+	}
+	var res []Result
+	for _, mig := range targets {
+		r, ran, err := m.apply(ctx, conn, mig, DirDown, 0)
+		if err != nil {
+			return res, err
+		}
+		if ran {
+			res = append(res, r)
+		}
+	}
+	return res, nil
+}
+
+func (m *Migrator) rollbackTargets(applied map[int64]record, steps int, all bool) ([]*Migration, error) {
 	type entry struct {
 		version int64
 		record
@@ -478,17 +503,7 @@ func (m *Migrator) rollback(ctx context.Context, conn *sql.Conn, steps int, all 
 		}
 		targets = append(targets, mig)
 	}
-	var res []Result
-	for _, mig := range targets {
-		r, ran, err := m.apply(ctx, conn, mig, DirDown, 0)
-		if err != nil {
-			return res, err
-		}
-		if ran {
-			res = append(res, r)
-		}
-	}
-	return res, nil
+	return targets, nil
 }
 
 func (m *Migrator) apply(ctx context.Context, conn *sql.Conn, mig *Migration, dir Direction, batch int) (Result, bool, error) {

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Start throwaway database containers, export MIGRATE_TEST_*_URL for them,
-# run the given command, then remove the containers.
+# Start throwaway database containers, export MIGRATE_TEST_*_URL for them
+# and MIGRATE_TEST_*_CLI (a shell command that runs the engine's own client,
+# reading SQL from stdin), run the given command, then remove the containers.
 #
 #   scripts/with-dbs.sh go test ./...
 #
@@ -51,27 +52,33 @@ start MIGRATE_TEST_COCKROACH_URL crdb -p 127.0.0.1::26257 cockroachdb/cockroach:
 if [ -z "${MIGRATE_TEST_POSTGRES_URL:-}" ]; then
   wait_for pg pg_isready -U postgres -h 127.0.0.1
   export MIGRATE_TEST_POSTGRES_URL="postgres://postgres:pw@127.0.0.1:$(port pg 5432)/postgres?sslmode=disable"
+  export MIGRATE_TEST_POSTGRES_CLI="docker exec -i migrate-test-pg-$$ psql -q -v ON_ERROR_STOP=1 -U postgres -d postgres"
 fi
 if [ -z "${MIGRATE_TEST_MYSQL_URL:-}" ]; then
   wait_for mysql mysql -h127.0.0.1 -uroot -ppw -e 'SELECT 1'
   export MIGRATE_TEST_MYSQL_URL="mysql://root:pw@127.0.0.1:$(port mysql 3306)/"
+  export MIGRATE_TEST_MYSQL_CLI="docker exec -i migrate-test-mysql-$$ mysql -h127.0.0.1 -uroot -ppw"
 fi
 if [ -z "${MIGRATE_TEST_MARIADB_URL:-}" ]; then
   wait_for mariadb mariadb -h127.0.0.1 -uroot -ppw -e 'SELECT 1'
   export MIGRATE_TEST_MARIADB_URL="mysql://root:pw@127.0.0.1:$(port mariadb 3306)/"
+  export MIGRATE_TEST_MARIADB_CLI="docker exec -i migrate-test-mariadb-$$ mariadb -h127.0.0.1 -uroot -ppw"
 fi
 if [ -z "${MIGRATE_TEST_SQLSERVER_URL:-}" ]; then
   wait_for mssql /opt/mssql-tools18/bin/sqlcmd -C -S 127.0.0.1 -U sa -P "$MSSQL_PW" -Q 'SELECT 1'
   export MIGRATE_TEST_SQLSERVER_URL="sqlserver://sa:${MSSQL_PW}@127.0.0.1:$(port mssql 1433)"
+  export MIGRATE_TEST_SQLSERVER_CLI="docker exec -i migrate-test-mssql-$$ /opt/mssql-tools18/bin/sqlcmd -C -b -S 127.0.0.1 -U sa -P $MSSQL_PW"
 fi
 
 if [ -z "${MIGRATE_TEST_TIDB_URL:-}" ]; then
   wait_cmd tidb docker run --rm --network "container:migrate-test-tidb-$$" mysql:8.4 mysql -h127.0.0.1 -P4000 -uroot -e 'SELECT 1'
   export MIGRATE_TEST_TIDB_URL="tidb://root@127.0.0.1:$(port tidb 4000)/"
+  export MIGRATE_TEST_TIDB_CLI="docker run --rm -i --network container:migrate-test-tidb-$$ mysql:8.4 mysql -h127.0.0.1 -P4000 -uroot"
 fi
 if [ -z "${MIGRATE_TEST_COCKROACH_URL:-}" ]; then
   wait_for crdb ./cockroach sql --insecure -e 'SELECT 1'
   export MIGRATE_TEST_COCKROACH_URL="cockroachdb://root@127.0.0.1:$(port crdb 26257)/defaultdb?sslmode=disable"
+  export MIGRATE_TEST_COCKROACH_CLI="docker exec -i migrate-test-crdb-$$ ./cockroach sql --insecure -d defaultdb"
 fi
 
 export MIGRATE_TEST_REQUIRE_ALL=1

@@ -116,6 +116,25 @@ file and run `migrate up` again — there is no dirty flag and no `force`.
 Two processes running `up` at the same time (say, two replicas starting)
 take turns on a database lock; each migration still runs exactly once.
 
+### See the SQL first, or hand it to a DBA
+
+```sh
+migrate up --dry-run          # print what up would run; nothing is executed
+migrate rollback --dry-run    # same for rollback (takes --step)
+
+# a script for someone who runs SQL by hand, no database connection needed
+migrate script --dialect postgres > release.sql
+migrate script --dialect mysql --from 20261201090000 --to 20261208120000 > release.sql
+psql -v ON_ERROR_STOP=1 -f release.sql   # or mysql, sqlcmd -b, sqlite3 -bail, cockroach sql
+```
+
+The script wraps each migration in its own transaction (unless it is
+`notransaction`) together with its row in the history table, so `migrate
+status` afterwards shows exactly what ran, as one batch. `--from` is
+exclusive, `--to` inclusive; with no `--database`, `--dialect` names the
+engine. A Go migration has no SQL to print, so `script` refuses a range that
+contains one. Run the script with a client that stops at the first error.
+
 ## Generate a migration from a schema diff
 
 Keep the schema you want in a plain SQL file, or change a dev database by

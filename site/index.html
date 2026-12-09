@@ -284,6 +284,8 @@ DROP TABLE users;</code></pre>
               <tr><td><code>migrate redo</code></td><td>Revert and re-apply the last migration</td></tr>
               <tr><td><code>migrate validate</code></td><td>Exit 1 if an applied file changed or is gone</td></tr>
               <tr><td><code>migrate fresh --force</code></td><td>Drop every table, then up</td></tr>
+              <tr><td><code>migrate up --dry-run</code></td><td>Print the SQL up would run, without running it</td></tr>
+              <tr><td><code>migrate script</code></td><td>Write a SQL script for a DBA to run by hand</td></tr>
             </tbody>
           </table>
           <p class="notes">The database comes from <code>DATABASE_URL</code> or <code>--database</code>, e.g. <code>postgres://app:secret@localhost:5432/app</code>, <code>mysql://…</code>, <code>sqlserver://…</code>, <code>sqlite://app.db</code>.</p>
