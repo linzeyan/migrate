@@ -211,6 +211,9 @@ func randName(prefix string) string {
 // database (MySQL, SQL Server) whose name has upper-case letters.
 func inMixedCaseNamespace(t *testing.T, tg testdb.Target, prefix string) testdb.Target {
 	t.Helper()
+	if fam(tg) == "sqlite" {
+		return tg
+	}
 	name := randName(prefix)
 	u, err := url.Parse(tg.URL)
 	if err != nil {
@@ -218,8 +221,6 @@ func inMixedCaseNamespace(t *testing.T, tg testdb.Target, prefix string) testdb.
 	}
 	q := u.Query()
 	switch fam(tg) {
-	case "sqlite":
-		return tg
 	case "postgres":
 		exec(t, tg, `CREATE SCHEMA "`+name+`"`)
 		q.Set("search_path", `"`+name+`"`)
