@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>migrate — versioned SQL migrations for Go</title>
-<meta name="description" content="A Go library and CLI for versioned SQL migrations: batches you can roll back, no dirty state, Go migrations and migrations generated from a schema diff.">
+<meta name="description" content="A Go library and CLI for versioned SQL migrations: batches you can roll back, no dirty state, Go migrations, migrations generated from a schema diff, and table sync between SQLite, PostgreSQL, MySQL, MariaDB and SQL Server.">
 <link rel="icon" href="migrate.svg" type="image/svg+xml">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -121,6 +121,7 @@ h1 {
   .layer.b2 { animation-delay: 220ms; }
   .layer.pending { animation-delay: 420ms; }
   .strata { display: flex; flex-direction: column; }
+  .sync-figure .layer { animation: none; }
   @keyframes settle { from { opacity: 0; transform: translateY(-14px); } }
 }
 
@@ -158,6 +159,14 @@ thead th { font: 600 0.75rem var(--display); text-transform: uppercase; letter-s
 .notes { color: var(--muted); font-size: 0.9375rem; max-width: 46rem; }
 
 .cmds td:first-child { white-space: nowrap; }
+
+.sync-figure { margin: 0; font-family: var(--mono); font-size: 0.8125rem; }
+.sync-figure .layer { grid-template-columns: 6.25rem 1fr; }
+.sync-figure .layer li { grid-template-columns: 5.5rem 1fr; }
+.sync-figure .layer.live { border: 1.5px dashed var(--link); background: transparent; }
+.sync-figure figcaption { display: block; font: 400 0.8125rem var(--display); color: var(--muted); margin-top: 0.85rem; }
+.logs { margin-top: 2.5rem; }
+.logs td:first-child, .logs th:first-child { white-space: nowrap; }
 .cmds code { background: none; padding: 0; }
 
 footer { border-top: 1px solid var(--rule); padding: 2rem 0 3rem; color: var(--muted); font-size: 0.9375rem; display: flex; flex-wrap: wrap; gap: 0.5rem 1.5rem; justify-content: space-between; }
@@ -173,7 +182,9 @@ footer { border-top: 1px solid var(--rule); padding: 2rem 0 3rem; color: var(--m
 }
 @media (max-width: 480px) {
   .layer { grid-template-columns: 4.25rem 1fr; }
-  .layer li { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .layer li, .sync-figure .layer li { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .sync-figure .layer { grid-template-columns: 5.5rem 1fr; }
+  .sync-figure .layer li span:last-child { overflow-wrap: anywhere; }
 }
 </style>
 </head>
@@ -186,6 +197,7 @@ footer { border-top: 1px solid var(--rule); padding: 2rem 0 3rem; color: var(--m
         <li><a href="#install">Install</a></li>
         <li><a href="#files">Files</a></li>
         <li><a href="#commands">Commands</a></li>
+        <li><a href="#sync">Sync</a></li>
         <li><a href="#databases">Databases</a></li>
         <li><a href="#library">Library</a></li>
         <li><a href="https://github.com/linzeyan/migrate">GitHub</a></li>
@@ -317,6 +329,54 @@ migrate: up 20261208120000_add_comments: statement 2 of 3: ERROR: relation "post
         <pre><code>$ migrate diff add_posts --schema schema.sql \
     --dev-url postgres://localhost:5433/dev
 created migrations/20261209100000_add_posts.sql</code></pre>
+      </div>
+    </section>
+
+    <section id="sync" aria-labelledby="sync-h">
+      <div class="split">
+        <div class="prose">
+          <h2 id="sync-h">Copy a database, then keep up</h2>
+          <p><code>migrate sync</code> copies tables between SQLite, PostgreSQL, MySQL, MariaDB and SQL Server, in any direction, and creates the ones the target lacks. Then it applies every insert, update and delete the source makes, read from the source's own change log.</p>
+          <ul>
+            <li>Kill it, lose the connection or press Ctrl-C: the same command continues from the last commit. A finished table is never copied twice.</li>
+            <li>A value the target can't hold stops the copy with the row named. Nothing is rounded, cut short or turned into <code>?</code>.</li>
+            <li>Names keep their spelling and case, or take the target's style with <code>--names convention</code>. <code>--type users.age=smallint</code> picks a type and checks every value first.</li>
+            <li><code>--once</code> stops when the target has caught up, for cron. <code>sync drop --source</code> removes the slot, capture or triggers sync added.</li>
+          </ul>
+        </div>
+        <div class="stack">
+          <pre><code>$ migrate sync --source mysql://app@db/app \
+    --target postgres://localhost/copy
+users: copied 120000 rows
+orders: copied 845210 rows
+orders: applied 3 changed rows</code></pre>
+          <figure class="sync-figure strata" aria-label="migrate sync status: two tables copied, changes applied up to a binary log position">
+            <div class="layer live">
+              <span class="tag">Changes</span>
+              <ol><li><span>4 rows</span><span>at mysql-bin.000012:91822</span></li></ol>
+            </div>
+            <div class="layer b2">
+              <span class="tag">Copied</span>
+              <ol><li><span>orders</span><span>845210 rows</span></li></ol>
+            </div>
+            <div class="layer b1">
+              <span class="tag">Copied</span>
+              <ol><li><span>users</span><span>120000 rows</span></li></ol>
+            </div>
+            <figcaption><code>migrate sync status</code> shows how far a job got</figcaption>
+          </figure>
+        </div>
+      </div>
+      <div class="scroll logs">
+        <table>
+          <thead><tr><th scope="col">Source</th><th scope="col">Changes read from</th><th scope="col">Needs</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">MySQL, MariaDB</th><td>Binary log, as a replica</td><td><code>binlog_format=ROW</code>, <code>binlog_row_image=FULL</code></td></tr>
+            <tr><th scope="row">PostgreSQL</th><td>Logical replication</td><td><code>wal_level=logical</code>, a user with <code>REPLICATION</code></td></tr>
+            <tr><th scope="row">SQL Server</th><td>Change data capture</td><td>SQL Server Agent running</td></tr>
+            <tr><th scope="row">SQLite</th><td>Triggers sync adds</td><td>Write access to the file</td></tr>
+          </tbody>
+        </table>
       </div>
     </section>
 

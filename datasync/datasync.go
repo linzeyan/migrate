@@ -1,0 +1,666 @@
+// Package datasync copies tables from one database to another: SQLite,
+// PostgreSQL, MySQL, MariaDB and SQL Server, in any direction.
+//
+// Copy creates each missing table on the target, translating column types
+// between engines, then copies the rows in primary-key order, a page at a
+// time. Every page is written together with a checkpoint row in the target's
+// migrate_sync table, in one transaction, so a copy that is interrupted —
+// killed, cancelled, a lost connection — continues from the last committed
+// page when Copy runs again with the same Job. Rows are written as upserts,
+// so copying a page twice changes nothing.
+//
+// Every copied table needs a primary key. Indexes other than the primary
+// key, foreign keys, defaults and checks are not copied.
+//
+//	err := datasync.Copy(ctx, datasync.Options{
+//		Source: src, SourceDialect: migrate.MySQL,
+//		Target: dst, TargetDialect: migrate.Postgres,
+//	})
+package datasync
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/linzeyan/migrate"
+)
+
+// StateTable is the table on the target that records how far each job got.
+const StateTable = "migrate_sync"
+
+// DefaultJob names the checkpoint when Options.Job is empty.
+const DefaultJob = "default"
+
+// DefaultBatch is the page size when Options.Batch is zero.
+const DefaultBatch = 1000
+
+// Options configures Copy.
+type Options struct {
+	Source        *sql.DB
+	SourceDialect migrate.Dialect
+	Target        *sql.DB
+	TargetDialect migrate.Dialect
+	// Tables to copy; every table of the source's current schema when
+	// empty, except migrate's own history and lock tables and StateTable.
+	Tables []string
+	// Job names the checkpoint, so one target can receive several copies;
+	// DefaultJob when empty.
+	Job string
+	// Batch is how many rows a page holds; DefaultBatch when zero. A page
+	// is also capped by the target's limit on bind parameters.
+	Batch int
+	// Names chooses the target's table and column names; NamesKeep, the
+	// default, uses the source's names and case exactly.
+	Names Names
+	// Types gives columns a target type of your choosing, written in the
+	// target's SQL and keyed by source "table.column": {"users.age":
+	// "bigint"}. Before anything is copied, a conversion that can never
+	// work is refused, and one that could lose data (narrowing, text to
+	// number, timestamp to date) has every source value checked; the copy
+	// stops listing the values that would change.
+	Types map[string]string
+	// Progress, when set, is called after every committed page, once for
+	// each table that was already complete, and, in Sync, for every table
+	// a committed batch of changes touched.
+	Progress func(Progress)
+	// SourceURL is the source's URL, needed by Sync to read the change log
+	// of MySQL, MariaDB and PostgreSQL over a replication connection.
+	SourceURL string
+	// Once makes Sync return once it has applied every change the source
+	// committed before the copy finished, instead of following changes
+	// until ctx is cancelled.
+	Once bool
+}
+
+// Progress reports one table's state.
+type Progress struct {
+	Table string
+	// Rows copied so far for this table, including earlier runs.
+	Rows int64
+	// Done is set when the table is complete.
+	Done bool
+	// Skipped is set, with Done, for a table an earlier run completed.
+	Skipped bool
+	// Changes is how many changed rows of the table a batch of changes
+	// applied; set only by Sync after the copy.
+	Changes int
+	// Emptied is set when the batch emptied the table, as the source's
+	// TRUNCATE did.
+	Emptied bool
+}
+
+var stateTable = &table{name: StateTable}
+
+func init() {
+	cols := []*column{
+		{name: "job", kind: kindString, size: 100},
+		{name: "tbl", kind: kindString, size: 200},
+		{name: "done", kind: kindBool},
+		{name: "last_key", kind: kindString, nullable: true},
+		{name: "row_count", kind: kindInt64},
+		{name: "updated_at", kind: kindTimestampTZ},
+	}
+	stateTable.cols = cols
+	stateTable.key = cols[:2]
+}
+
+type state struct {
+	done    bool
+	lastKey []any
+	rows    int64
+	// pos is the change log position of the changesRow.
+	pos string
+}
+
+// changesRow is the StateTable row that records how far a job has
+// applied the source's changes.
+const changesRow = "@changes"
+
+func inTx(ctx context.Context, dst *endpoint, fn func(*sql.Tx) error) error {
+	tx, err := dst.conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	if err := fn(tx); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	return tx.Commit()
+}
+
+func family(d migrate.Dialect) (string, error) {
+	if d == nil {
+		return "", errors.New("no dialect")
+	}
+	switch d.Name() {
+	case "postgres", "mysql", "sqlserver", "sqlite":
+		return d.Family(), nil
+	}
+	return "", fmt.Errorf("sync does not support %s", d.Name())
+}
+
+type endpoint struct {
+	conn   *sql.Conn
+	family string
+}
+
+func open(ctx context.Context, db *sql.DB, d migrate.Dialect) (*endpoint, error) {
+	f, err := family(d)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if f == "mysql" {
+		if _, err := conn.ExecContext(ctx, `SET time_zone = '+00:00'`); err != nil {
+			conn.Close()
+			return nil, err
+		}
+	}
+	return &endpoint{conn: conn, family: f}, nil
+}
+
+// Copy copies the source's tables to the target, continuing an earlier,
+// interrupted copy of the same job. A table that is already complete for
+// the job is not copied again; Drop forgets a job.
+func Copy(ctx context.Context, opts Options) error {
+	return run(ctx, opts, false)
+}
+
+func run(ctx context.Context, opts Options, following bool) error {
+	if opts.Job == "" {
+		opts.Job = DefaultJob
+	}
+	if opts.Batch <= 0 {
+		opts.Batch = DefaultBatch
+	}
+	src, err := open(ctx, opts.Source, opts.SourceDialect)
+	if err != nil {
+		return fmt.Errorf("source: %w", err)
+	}
+	defer src.conn.Close()
+	dst, err := open(ctx, opts.Target, opts.TargetDialect)
+	if err != nil {
+		return fmt.Errorf("target: %w", err)
+	}
+	defer dst.conn.Close()
+
+	all, err := inspect(ctx, src.conn, src.family, src.family != dst.family)
+	if err != nil {
+		return fmt.Errorf("source: %w", err)
+	}
+	tables, err := selectTables(all, opts.Tables, src.family)
+	if err != nil {
+		return err
+	}
+	rename(opts.Names, dst.family, tables)
+	fold, err := targetFolding(ctx, dst)
+	if err != nil {
+		return fmt.Errorf("target: %w", err)
+	}
+	problems := checkNames(dst.family, fold, tables)
+	problems = append(problems, applyTypes(dst.family, tables, opts.Types)...)
+	if len(problems) == 0 {
+		if problems, err = checkConversions(ctx, src, dst.family, tables); err != nil {
+			return fmt.Errorf("source: %w", err)
+		}
+	}
+	if len(problems) > 0 {
+		return fmt.Errorf("cannot copy:\n  %s", strings.Join(problems, "\n  "))
+	}
+
+	if err := ensureTable(ctx, dst, "", stateTable, nil, fold); err != nil {
+		return err
+	}
+	states, err := loadStates(ctx, dst, opts.Job)
+	if err != nil {
+		return err
+	}
+	var f feed
+	changes, started := states[changesRow]
+	if following {
+		if !started && len(states) > 0 {
+			return fmt.Errorf("job %s was copied without following changes; run sync drop for it, or pick another job", opts.Job)
+		}
+		if f, err = newFeed(ctx, src, opts, tables, changes.pos, src.family != dst.family, states); err != nil {
+			return fmt.Errorf("source: %w", err)
+		}
+		defer func() { _ = f.close() }()
+		if !started {
+			if changes.pos, err = f.start(ctx); err != nil {
+				return fmt.Errorf("source: %w", err)
+			}
+			if err := inTx(ctx, dst, func(tx *sql.Tx) error {
+				return saveState(ctx, tx, dst, opts.Job, changesRow, false, changes.pos, 0)
+			}); err != nil {
+				return err
+			}
+		}
+	}
+	existing, err := inspect(ctx, dst.conn, dst.family, true)
+	if err != nil {
+		return fmt.Errorf("target: %w", err)
+	}
+	for _, t := range tables {
+		if err := ensureTable(ctx, dst, src.family, t, existing, fold); err != nil {
+			return err
+		}
+	}
+	created, err := inspect(ctx, dst.conn, dst.family, true)
+	if err != nil {
+		return fmt.Errorf("target: %w", err)
+	}
+	writers := map[*table]*writer{}
+	for _, t := range tables {
+		if writers[t], err = newWriter(dst, src.family, t, targetSpecs(t, created, fold), opts.Batch); err != nil {
+			return err
+		}
+	}
+	for _, t := range tables {
+		st := states[t.name]
+		if st.done {
+			if opts.Progress != nil {
+				opts.Progress(Progress{Table: t.name, Rows: st.rows, Done: true, Skipped: true})
+			}
+			continue
+		}
+		if err := copyTable(ctx, src, dst, t, opts, st, writers[t]); err != nil {
+			return fmt.Errorf("copy %s: %w", t.name, err)
+		}
+	}
+	if f == nil {
+		return nil
+	}
+	return follow(ctx, src, dst, f, writers, opts, changes)
+}
+
+func selectTables(all []*table, names []string, srcFamily string) ([]*table, error) {
+	skip := []string{migrate.DefaultTable, migrate.DefaultTable + "_lock", StateTable, MarkerTable}
+	var out []*table
+	if len(names) == 0 {
+		for _, t := range all {
+			if !slices.Contains(skip, t.name) && !strings.HasPrefix(t.name, StateTable+"_") {
+				out = append(out, t)
+			}
+		}
+	} else {
+		for _, n := range names {
+			i := slices.IndexFunc(all, func(t *table) bool { return t.name == n })
+			if i < 0 {
+				return nil, fmt.Errorf("source has no table %q", n)
+			}
+			out = append(out, all[i])
+		}
+	}
+	var problems []string
+	for _, t := range out {
+		if len(t.key) == 0 {
+			problems = append(problems, t.name+": no primary key")
+		}
+		for _, c := range t.cols {
+			if c.err != nil {
+				problems = append(problems, fmt.Sprintf("%s.%s: %v", t.name, c.name, c.err))
+			}
+		}
+		for _, k := range t.key {
+			if srcFamily == "sqlite" && (k.kind == kindDate || k.kind == kindTime || k.kind == kindTimestamp || k.kind == kindTimestampTZ) {
+				problems = append(problems, fmt.Sprintf("%s.%s: a %s primary key in SQLite is not supported", t.name, k.name, k.kind))
+			}
+		}
+	}
+	if len(problems) > 0 {
+		return nil, fmt.Errorf("cannot copy:\n  %s", strings.Join(problems, "\n  "))
+	}
+	return out, nil
+}
+
+func tableExists(ctx context.Context, e *endpoint, name string) (bool, error) {
+	var q string
+	switch e.family {
+	case "postgres":
+		q = `SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = $1`
+	case "mysql":
+		q = `SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?`
+	case "sqlserver":
+		q = `SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = SCHEMA_NAME() AND table_name = @p1`
+	default:
+		q = `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?`
+	}
+	var n int
+	err := e.conn.QueryRowContext(ctx, q, name).Scan(&n)
+	return n > 0, err
+}
+
+// ensureTable creates t on the target unless a table of that name exists,
+// in which case it must have every column t has. existing is the target's
+// tables; nil means look the name up. fold is how the target compares names.
+func ensureTable(ctx context.Context, dst *endpoint, srcFamily string, t *table, existing []*table, fold folding) error {
+	if existing == nil {
+		ok, err := tableExists(ctx, dst, t.out())
+		if err != nil || ok {
+			return err
+		}
+	} else if i := slices.IndexFunc(existing, func(e *table) bool { return fold.tables(e.name) == fold.tables(t.out()) }); i >= 0 {
+		var missing []string
+		for _, c := range t.cols {
+			if !slices.ContainsFunc(existing[i].cols, func(e *column) bool { return fold.columns(e.name) == fold.columns(c.out()) }) {
+				missing = append(missing, c.out())
+			}
+		}
+		if len(missing) > 0 {
+			return fmt.Errorf("target table %s has no column %s; add it or drop the table", existing[i].name, strings.Join(missing, ", "))
+		}
+		return nil
+	}
+	ddl, err := createTable(dst.family, srcFamily, t)
+	if err != nil {
+		return err
+	}
+	if _, err := dst.conn.ExecContext(ctx, ddl); err != nil {
+		return fmt.Errorf("create %s on the target: %w\n%s", t.out(), err, ddl)
+	}
+	return nil
+}
+
+func loadStates(ctx context.Context, dst *endpoint, job string) (map[string]state, error) {
+	rows, err := dst.conn.QueryContext(ctx, `SELECT tbl, done, last_key, row_count FROM `+
+		quoteIdent(dst.family, StateTable)+` WHERE job = `+placeholder(dst.family, 1), job)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]state{}
+	for rows.Next() {
+		var tbl string
+		var done any
+		var key sql.NullString
+		var st state
+		if err := rows.Scan(&tbl, &done, &key, &st.rows); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		b, err := toBool(done)
+		if err != nil {
+			rows.Close()
+			return nil, err
+		}
+		st.done = b.(bool)
+		if tbl == changesRow {
+			st.pos = key.String
+		} else if key.Valid {
+			if st.lastKey, err = decodeKey(key.String); err != nil {
+				rows.Close()
+				return nil, err
+			}
+		}
+		out[tbl] = st
+	}
+	return out, closeRows(rows)
+}
+
+func columnTypes(dst, src string, t *table) ([]string, error) {
+	types := make([]string, len(t.cols))
+	for i, c := range t.cols {
+		var err error
+		if types[i], err = columnType(dst, src, c, keyBudget(dst, t, c)); err != nil {
+			return nil, err
+		}
+	}
+	return types, nil
+}
+
+// targetSpecs returns, for each column of t, the target column it is
+// written to as the target reports it, or nil where that is unknown.
+func targetSpecs(t *table, target []*table, fold folding) []*column {
+	specs := make([]*column, len(t.cols))
+	i := slices.IndexFunc(target, func(e *table) bool { return fold.tables(e.name) == fold.tables(t.out()) })
+	if i < 0 {
+		return specs
+	}
+	for j, c := range t.cols {
+		k := slices.IndexFunc(target[i].cols, func(e *column) bool { return fold.columns(e.name) == fold.columns(c.out()) })
+		if k >= 0 && target[i].cols[k].err == nil {
+			specs[j] = target[i].cols[k]
+		}
+	}
+	return specs
+}
+
+func copyTable(ctx context.Context, src, dst *endpoint, t *table, opts Options, st state, w *writer) error {
+	keyIdx := make([]int, len(t.key))
+	for i, k := range t.key {
+		keyIdx[i] = slices.Index(t.cols, k)
+	}
+	firstStmt, err := src.conn.PrepareContext(ctx, pageQuery(src.family, t, true, w.limit))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = firstStmt.Close() }()
+	nextStmt, err := src.conn.PrepareContext(ctx, pageQuery(src.family, t, false, w.limit))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = nextStmt.Close() }()
+
+	for {
+		var rows *sql.Rows
+		if st.lastKey == nil {
+			rows, err = firstStmt.QueryContext(ctx)
+		} else {
+			last := make([]any, len(st.lastKey))
+			for i, v := range st.lastKey {
+				last[i] = keyArg(src.family, t.key[i].kind, t.key[i].native, v)
+			}
+			rows, err = nextStmt.QueryContext(ctx, keyArgs(last)...)
+		}
+		if err != nil {
+			return err
+		}
+		page, last, err := readPage(rows, t, keyIdx)
+		if err != nil {
+			return err
+		}
+		n := len(page) / len(t.cols)
+		done := n < w.limit
+		key := st.lastKey
+		if n > 0 {
+			key = last
+		}
+		encoded := any(nil)
+		if key != nil {
+			s, err := encodeKey(key)
+			if err != nil {
+				return err
+			}
+			encoded = s
+		}
+
+		tx, err := dst.conn.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		err = w.upsert(ctx, tx, page)
+		if err == nil {
+			err = saveState(ctx, tx, dst, opts.Job, t.name, done, encoded, st.rows+int64(n))
+		}
+		if err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		st = state{done: done, lastKey: key, rows: st.rows + int64(n)}
+		if opts.Progress != nil {
+			opts.Progress(Progress{Table: t.name, Rows: st.rows, Done: done})
+		}
+		if done {
+			return nil
+		}
+	}
+}
+
+func saveState(ctx context.Context, tx *sql.Tx, dst *endpoint, job, tbl string, done bool, key any, rows int64) error {
+	types, err := columnTypes(dst.family, "", stateTable)
+	if err != nil {
+		return err
+	}
+	args := []any{job, tbl, done, key, rows, time.Now().UTC()}
+	for i, v := range args {
+		if args[i], err = bind(dst.family, stateTable.cols[i].kind, v); err != nil {
+			return err
+		}
+	}
+	_, err = tx.ExecContext(ctx, upsertSQL(dst.family, stateTable, 1, types), args...)
+	return err
+}
+
+// writer writes canonical rows of one table to the target.
+type writer struct {
+	dst   *endpoint
+	t     *table
+	types []string
+	specs []*column
+	limit int
+	full  string
+}
+
+func newWriter(dst *endpoint, srcFamily string, t *table, specs []*column, batch int) (*writer, error) {
+	types, err := columnTypes(dst.family, srcFamily, t)
+	if err != nil {
+		return nil, err
+	}
+	for i, spec := range specs {
+		if spec != nil && spec.codePage != 0 && !t.isKey(t.cols[i]) {
+			types[i] = "nvarchar(max)"
+		}
+	}
+	w := &writer{dst: dst, t: t, types: types, specs: specs, limit: min(batch, maxParams(dst.family)/len(t.cols))}
+	w.full = upsertSQL(dst.family, t, w.limit, types)
+	return w, nil
+}
+
+// value turns the canonical value v of column i into what the target's
+// driver is given.
+func (w *writer) value(i int, v any) (any, error) {
+	c := w.t.cols[i]
+	k := c.kind
+	var err error
+	if c.dst != nil {
+		if v, err = convert(w.dst.family, c.kind, v, c.dst); err != nil {
+			return nil, fmt.Errorf("%s: %w", c.name, err)
+		}
+		k = c.dst.kind
+	}
+	if spec := w.specs[i]; spec != nil && v != nil && spec.kind == k {
+		if err := fits(w.dst.family, spec, v); err != nil {
+			return nil, fmt.Errorf("%s: %w", c.name, err)
+		}
+	}
+	b, err := bind(w.dst.family, k, v)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", c.name, err)
+	}
+	return b, nil
+}
+
+// upsert writes page, canonical values row after row.
+func (w *writer) upsert(ctx context.Context, tx *sql.Tx, page []any) error {
+	per := len(w.t.cols)
+	for len(page) > 0 {
+		n := min(len(page)/per, w.limit)
+		args := make([]any, n*per)
+		for i := range args {
+			var err error
+			if args[i], err = w.value(i%per, page[i]); err != nil {
+				return err
+			}
+		}
+		stmt := w.full
+		if n < w.limit {
+			stmt = upsertSQL(w.dst.family, w.t, n, w.types)
+		}
+		if _, err := tx.ExecContext(ctx, stmt, args...); err != nil {
+			return err
+		}
+		page = page[n*per:]
+	}
+	return nil
+}
+
+// delete removes the rows with these canonical primary keys.
+func (w *writer) delete(ctx context.Context, tx *sql.Tx, keys [][]any) error {
+	idx := make([]int, len(w.t.key))
+	for i, k := range w.t.key {
+		idx[i] = slices.Index(w.t.cols, k)
+	}
+	per := min(500, maxParams(w.dst.family)/len(idx))
+	for len(keys) > 0 {
+		chunk := keys[:min(per, len(keys))]
+		keys = keys[len(chunk):]
+		var args []any
+		for _, key := range chunk {
+			for j, v := range key {
+				b, err := w.value(idx[j], v)
+				if err != nil {
+					return err
+				}
+				args = append(args, keyArg(w.dst.family, w.t.cols[idx[j]].kind, w.types[idx[j]], b))
+			}
+		}
+		names := make([]string, len(idx))
+		casts := make([]string, len(idx))
+		for j, i := range idx {
+			names[j], casts[j] = w.t.cols[i].out(), w.types[i]
+		}
+		if w.dst.family != "sqlserver" {
+			casts = nil
+		}
+		q := "DELETE FROM " + quoteIdent(w.dst.family, w.t.out()) + " WHERE " + keyMatch(w.dst.family, names, len(chunk), casts)
+		if _, err := tx.ExecContext(ctx, q, args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// readPage returns the page's canonical values, row after row, and the raw
+// key values of its last row, which the next page starts after.
+func readPage(rows *sql.Rows, t *table, keyIdx []int) ([]any, []any, error) {
+	defer rows.Close()
+	var out, last []any
+	raw := make([]any, len(t.cols))
+	ptrs := make([]any, len(t.cols))
+	for i := range raw {
+		ptrs[i] = &raw[i]
+	}
+	for rows.Next() {
+		if err := rows.Scan(ptrs...); err != nil {
+			return nil, nil, err
+		}
+		for i, c := range t.cols {
+			v, err := normalize(c.kind, raw[i])
+			if err != nil {
+				return nil, nil, fmt.Errorf("%s: %w", c.name, err)
+			}
+			if s, ok := v.(string); ok && c.kind == kindString && c.fixed {
+				v = strings.TrimRight(s, " ")
+			}
+			out = append(out, v)
+		}
+		last = make([]any, len(keyIdx))
+		for i, k := range keyIdx {
+			last[i] = raw[k]
+			if b, ok := raw[k].([]byte); ok && t.cols[k].kind != kindBytes {
+				last[i] = string(b)
+			}
+		}
+	}
+	return out, last, rows.Err()
+}

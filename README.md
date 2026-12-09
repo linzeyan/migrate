@@ -169,6 +169,120 @@ functions, procedures, triggers and events that exist on one side only are
 printed as warnings for you to write by hand; when they exist on both sides
 their definitions are not compared.
 
+## Sync tables to another database
+
+`migrate sync` copies tables between SQLite, PostgreSQL, MySQL, MariaDB and
+SQL Server, in any direction, then keeps the target up to date: every row the
+source inserts, updates or deletes is applied to the target, read from the
+source's own change log. Missing tables are created on the target with the
+closest types the target has; the same engine keeps its own types.
+
+```sh
+migrate sync --source mysql://app:secret@db:3306/app --target postgres://localhost:5432/copy
+# users: copied 120000 rows
+# orders: copied 845210 rows
+# orders: applied 3 changed rows
+# users: applied 1 changed rows
+```
+
+A PostgreSQL slot keeps WAL on the server until sync has applied it, so a
+job you abandon should be dropped with its source, which removes the slot
+and publication (and on SQL Server and SQLite the capture and triggers sync
+added):
+
+```sh
+migrate sync drop --source postgres://… --target …
+```
+
+SQL Server keeps captured changes for three days by default; a job that
+stops for longer has to be copied again, and sync says so.
+
+It runs until interrupted. `--once` stops as soon as the target has caught
+up, for runs from cron; `--copy-only` copies the tables and exits without
+touching the change log, for sources that have none.
+
+| Source | Change log | Needs |
+|---|---|---|
+| MySQL, MariaDB | binary log, read as a replica | `log_bin` on, `binlog_format=ROW`, `binlog_row_image=FULL` (MySQL 8's defaults; MariaDB needs `--log-bin --binlog-format=ROW`); a user with `REPLICATION SLAVE` and `REPLICATION CLIENT` |
+| PostgreSQL | logical replication (`pgoutput`) | `wal_level=logical`; a user with `REPLICATION` that owns the tables. Sync creates a publication and a replication slot named `migrate_sync_…` |
+| SQL Server | change data capture | SQL Server Agent running (not Express); sysadmin the first time, to enable capture on the database. Sync enables it for each synced table and creates a small `migrate_sync_marker` table, captured too, to tell when the capture job has caught up. Tables with `(max)`, `text`, `xml` or `image` columns need `sp_configure 'max text repl size', -1` first: otherwise SQL Server rejects writes of longer values once they are captured, and sync refuses to start |
+| SQLite | triggers sync adds | write access to the file. Three triggers on each synced table record the keys of changed rows in a `migrate_sync_…` table in the same file; sync deletes what it has applied |
+
+Rows are copied in primary-key order, a page (`--batch`, default 1000) at a
+time, and each page is committed together with a checkpoint in the target's
+`migrate_sync` table. The change log position is recorded before the copy
+starts, so changes made while it runs are applied after it; each batch of
+changes is committed together with the position it reached. Kill it, lose the
+connection or press Ctrl-C, and the same command continues from the last
+commit; a finished table is not copied again. `migrate sync drop` forgets the
+checkpoint so the next run starts over (rows already copied stay and are
+overwritten by key). `--tables a,b` picks tables; `--job NAME` keeps several
+syncs apart on one target. `migrate sync status --target …` shows how far a
+job got:
+
+```text
+job default
+  orders   copied, 845210 rows, 2026-12-10T09:12:44Z
+  users    copied, 120000 rows, 2026-12-10T09:11:02Z
+  changes  4 changed rows applied, at mysql-bin.000012:91822, 2026-12-10T09:30:15Z
+```
+
+A changed row is read again from the source by its primary key and written as
+it is now, or deleted when the source no longer has it, so the target ends up
+equal to the source whatever order changes arrive in; `TRUNCATE` empties the
+target table too. Altering a synced table
+on the source (`ALTER TABLE`, `DROP TABLE`, or dropping and creating it again
+while sync was not running) stops the sync with an error that names the table; drop it on the target and run `sync drop`, or sync it under
+another `--job`.
+
+Every table needs a primary key, and the copy refuses to start — listing every
+problem — when one has none or uses a type it cannot carry (PostgreSQL ranges,
+geometry types). Only the primary key is created on the target: other
+indexes, foreign keys, defaults and checks are not copied. Where a target
+cannot hold a value the copy stops with an error instead of changing it:
+
+- NaN and infinity exist only in PostgreSQL (SQLite holds infinity).
+- `decimal` is at most 65 digits in MySQL and 38 in SQL Server; an unbounded
+  PostgreSQL `numeric` becomes `decimal(65,30)` and `decimal(38,10)`.
+- MariaDB rejects JSON nested deeper than 31 levels.
+- MySQL has no time zone in `datetime`, so `timestamptz` arrives in UTC;
+  PostgreSQL and MySQL keep microseconds, SQL Server's 100 ns are rounded.
+- PostgreSQL arrays arrive as JSON, enums and `interval`, `inet` and similar
+  types as text, except on PostgreSQL itself.
+- A text value longer than the target column, or with characters a SQL Server
+  `varchar` code page cannot store, stops the copy — SQL Server would
+  otherwise cut it short or turn the characters into `?` without an error.
+  A text primary key gets the target's index limit (MySQL 3072 bytes, SQL
+  Server 900), shared among the key's text columns.
+- SQLite does not enforce declared lengths, so a SQLite `VARCHAR(20)` is
+  copied as unbounded text.
+
+Names keep their exact spelling and case by default. `--names convention`
+writes them in the target's usual style instead — `UserAccounts.firstName`
+becomes `user_accounts.first_name` on PostgreSQL, MySQL and SQLite, and
+`user_accounts.first_name` becomes `UserAccounts.FirstName` on SQL Server.
+Either way the copy refuses names that would turn into the same object on the
+target: `Users` and `users` on SQL Server or SQLite, columns `id` and `ID`
+anywhere but PostgreSQL, a name longer than PostgreSQL's 63 bytes.
+
+To get a different type than sync would choose, name it in the target's SQL:
+
+```sh
+migrate sync --source … --target … --type users.age=smallint --type orders.total=numeric(12,2)
+```
+
+A type that can never hold the column's values (binary to integer, a date to
+a number) is refused at once. Anything that could change a value — a smaller
+integer or decimal, a shorter string, text to number, date or JSON, a
+timestamp to a date, a double to a real — has every source value checked
+first; when one would not survive, nothing is copied and the error lists the
+rows:
+
+```text
+migrate: cannot copy:
+  users.age to smallint, row id=8812: 70000 does not fit in int16
+```
+
 ## Use it as a library
 
 ```go

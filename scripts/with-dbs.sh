@@ -41,10 +41,10 @@ wait_cmd() { # short name, readiness command run on the host...
 
 MSSQL_PW='Migrate_Test1'
 
-start MIGRATE_TEST_POSTGRES_URL pg -e POSTGRES_PASSWORD=pw -p 127.0.0.1::5432 postgres:17-alpine
+start MIGRATE_TEST_POSTGRES_URL pg -e POSTGRES_PASSWORD=pw -p 127.0.0.1::5432 postgres:17-alpine -c wal_level=logical
 start MIGRATE_TEST_MYSQL_URL mysql -e MYSQL_ROOT_PASSWORD=pw -p 127.0.0.1::3306 mysql:8.4
-start MIGRATE_TEST_MARIADB_URL mariadb -e MARIADB_ROOT_PASSWORD=pw -p 127.0.0.1::3306 mariadb:11
-start MIGRATE_TEST_SQLSERVER_URL mssql --platform linux/amd64 -e ACCEPT_EULA=Y -e "MSSQL_SA_PASSWORD=$MSSQL_PW" \
+start MIGRATE_TEST_MARIADB_URL mariadb -e MARIADB_ROOT_PASSWORD=pw -p 127.0.0.1::3306 mariadb:11 --log-bin=mariadb-bin --binlog-format=ROW
+start MIGRATE_TEST_SQLSERVER_URL mssql --platform linux/amd64 -e ACCEPT_EULA=Y -e "MSSQL_SA_PASSWORD=$MSSQL_PW" -e MSSQL_AGENT_ENABLED=true \
   -p 127.0.0.1::1433 mcr.microsoft.com/mssql/server:2022-latest
 start MIGRATE_TEST_TIDB_URL tidb -p 127.0.0.1::4000 pingcap/tidb:latest
 start MIGRATE_TEST_COCKROACH_URL crdb -p 127.0.0.1::26257 cockroachdb/cockroach:latest start-single-node --insecure

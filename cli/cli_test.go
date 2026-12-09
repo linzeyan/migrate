@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/linzeyan/migrate"
+	"github.com/linzeyan/migrate/dburl"
 )
 
 func runCLI(t *testing.T, args ...string) (int, string, string) {
@@ -159,5 +160,126 @@ func TestScriptRefusesGoMigrations(t *testing.T) {
 	code := Run(context.Background(), opts, []string{"script", "--dialect", "sqlite", "--dir", t.TempDir()}, &out, &errOut)
 	if code != 1 || !strings.Contains(errOut.String(), "1_backfill is a Go migration") {
 		t.Fatalf("a Go migration has no SQL to hand to a DBA: %d %q", code, errOut.String())
+	}
+}
+
+func TestSyncCopiesTablesAndContinuesAJob(t *testing.T) {
+	dir := t.TempDir()
+	srcURL, dstURL := "sqlite://"+filepath.Join(dir, "src.db"), "sqlite://"+filepath.Join(dir, "dst.db")
+	src, _, err := dburl.Open(srcURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	for _, q := range []string{
+		`CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)`,
+		`INSERT INTO users VALUES (1, 'ada'), (2, 'alan'), (3, 'grace')`,
+	} {
+		if _, err := src.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sync := func(args ...string) (int, string, string) {
+		var out, errOut bytes.Buffer
+		code := Run(context.Background(), Options{}, append([]string{"sync", "--source", srcURL, "--target", dstURL}, args...), &out, &errOut)
+		return code, out.String(), errOut.String()
+	}
+	if code, out, errOut := sync("--copy-only", "--batch", "2"); code != 0 || out != "users: copied 3 rows\n" {
+		t.Fatalf("%d %q %q", code, out, errOut)
+	}
+	if code, out, _ := sync("--copy-only"); code != 0 || out != "users: already copied (3 rows)\n" {
+		t.Fatalf("a finished job is not copied again: %d %q", code, out)
+	}
+	if code, out, _ := sync("drop"); code != 0 || !strings.Contains(out, "forgot job default") {
+		t.Fatalf("%d %q", code, out)
+	}
+	if code, out, _ := sync("--copy-only"); code != 0 || out != "users: copied 3 rows\n" {
+		t.Fatalf("after drop the job starts over: %d %q", code, out)
+	}
+}
+
+func TestSyncRefusesATypeThatWouldChangeData(t *testing.T) {
+	dir := t.TempDir()
+	srcURL, dstURL := "sqlite://"+filepath.Join(dir, "src.db"), "sqlite://"+filepath.Join(dir, "dst.db")
+	src, _, err := dburl.Open(srcURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	for _, q := range []string{`CREATE TABLE users (id INTEGER PRIMARY KEY, age TEXT)`, `INSERT INTO users VALUES (1, '42'), (2, 'old')`} {
+		if _, err := src.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var out, errOut bytes.Buffer
+	code := Run(context.Background(), Options{}, []string{"sync", "--once", "--source", srcURL, "--target", dstURL, "--type", "users.age=INTEGER"}, &out, &errOut)
+	if code != 1 || !strings.Contains(errOut.String(), `users.age to INTEGER, row id=2: "old" is not a number`) {
+		t.Fatalf("%d %q", code, errOut.String())
+	}
+	if code := Run(context.Background(), Options{}, []string{"sync", "--once", "--source", srcURL, "--target", dstURL, "--type", "users.age"}, &out, &errOut); code != 2 {
+		t.Fatalf("--type without =TYPE is a usage error: %d", code)
+	}
+}
+
+func TestSyncOnceAppliesChangesSinceTheLastRun(t *testing.T) {
+	dir := t.TempDir()
+	srcURL, dstURL := "sqlite://"+filepath.Join(dir, "src.db"), "sqlite://"+filepath.Join(dir, "dst.db")
+	src, _, err := dburl.Open(srcURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	run := func(qs ...string) {
+		for _, q := range qs {
+			if _, err := src.Exec(q); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	run(`CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)`, `INSERT INTO users VALUES (1, 'ada'), (2, 'alan')`)
+	sync := func() (int, string, string) {
+		var out, errOut bytes.Buffer
+		code := Run(context.Background(), Options{}, []string{"sync", "--once", "--source", srcURL, "--target", dstURL}, &out, &errOut)
+		return code, out.String(), errOut.String()
+	}
+	if code, out, errOut := sync(); code != 0 || out != "users: copied 2 rows\n" {
+		t.Fatalf("%d %q %q", code, out, errOut)
+	}
+	run(`UPDATE users SET name = 'Ada' WHERE id = 1`, `DELETE FROM users WHERE id = 2`, `INSERT INTO users VALUES (3, 'grace')`)
+	if code, out, errOut := sync(); code != 0 || out != "users: already copied (2 rows)\nusers: applied 3 changed rows\n" {
+		t.Fatalf("%d %q %q", code, out, errOut)
+	}
+	dst, _, err := dburl.Open(dstURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+	var names string
+	if err := dst.QueryRow(`SELECT group_concat(name, ',') FROM (SELECT name FROM users ORDER BY id)`).Scan(&names); err != nil {
+		t.Fatal(err)
+	}
+	if names != "Ada,grace" {
+		t.Fatalf("target has %q", names)
+	}
+
+	cmd := func(args ...string) (int, string, string) {
+		var out, errOut bytes.Buffer
+		code := Run(context.Background(), Options{}, append([]string{"sync"}, args...), &out, &errOut)
+		return code, out.String(), errOut.String()
+	}
+	code, out, errOut := cmd("status", "--target", dstURL)
+	if code != 0 || !strings.Contains(out, "users    copied, 2 rows, ") || !strings.Contains(out, "changes  3 changed rows applied, at ") {
+		t.Fatalf("status: %d %q %q", code, out, errOut)
+	}
+	code, out, errOut = cmd("drop", "--source", srcURL, "--target", dstURL)
+	if code != 0 || !strings.Contains(out, "removed what sync added to the source") {
+		t.Fatalf("drop: %d %q %q", code, out, errOut)
+	}
+	var left int
+	if err := src.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'migrate_sync%'`).Scan(&left); err != nil || left != 0 {
+		t.Fatalf("%d triggers or tables left on the source: %v", left, err)
+	}
+	if code, out, _ = cmd("status", "--target", dstURL); code != 0 || out != "job default has not run on this target\n" {
+		t.Fatalf("status after drop: %d %q", code, out)
 	}
 }

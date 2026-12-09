@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/linzeyan/migrate"
+	"github.com/linzeyan/migrate/datasync"
 	"github.com/linzeyan/migrate/dburl"
 	"github.com/linzeyan/migrate/diff"
 )
@@ -72,6 +73,29 @@ Commands:
   refresh         reset, then apply everything       --force
   fresh           drop all tables, then apply all    --force
   validate        fail if an applied file changed or is missing
+  sync            copy tables from --source to --target, creating them, then
+                  apply the source's changes as they happen (MySQL and MariaDB
+                  binary log, PostgreSQL logical replication, SQL Server change
+                  data capture, SQLite triggers) until interrupted
+                    --source URL    default $SYNC_SOURCE_URL
+                    --target URL    default $SYNC_TARGET_URL
+                    --tables a,b    default every table with a primary key
+                    --job NAME      checkpoint name; default "default"
+                    --batch N       rows per page; default 1000
+                    --type T.C=TYPE give column C of table T this target type,
+                                    e.g. --type users.age=bigint; repeatable.
+                                    Refused when a value would not survive it
+                    --names STYLE   keep (default): names and case as the source has
+                                    them; convention: snake_case, PascalCase on
+                                    SQL Server
+                    --once          stop once the target has caught up
+                    --copy-only     copy the tables and exit, without reading
+                                    the source's changes
+                  an interrupted run continues where it stopped
+  sync status     show how far a job got on --target
+  sync drop       forget a job's checkpoint so the next sync starts over;
+                  with --source, also remove the slot, capture or triggers
+                  sync added there
   version         print the version
 
 Flags (every command):
@@ -121,6 +145,11 @@ type globals struct {
 	schema, to, devURL   string
 	from, upTo           int64
 	dialect              string
+	source, target, job  string
+	tables, names        string
+	batch                int
+	once, copyOnly       bool
+	types                map[string]string
 }
 
 func run(ctx context.Context, opts Options, args []string, stdout io.Writer) error {
@@ -156,6 +185,24 @@ func run(ctx context.Context, opts Options, args []string, stdout io.Writer) err
 		fset.StringVar(&g.dialect, "dialect", "", "")
 	case "reset", "refresh", "fresh":
 		fset.BoolVar(&g.force, "force", false, "")
+	case "sync":
+		fset.StringVar(&g.source, "source", os.Getenv("SYNC_SOURCE_URL"), "")
+		fset.StringVar(&g.target, "target", os.Getenv("SYNC_TARGET_URL"), "")
+		fset.StringVar(&g.tables, "tables", "", "")
+		fset.StringVar(&g.job, "job", datasync.DefaultJob, "")
+		fset.IntVar(&g.batch, "batch", datasync.DefaultBatch, "")
+		fset.BoolVar(&g.once, "once", false, "")
+		fset.BoolVar(&g.copyOnly, "copy-only", false, "")
+		fset.StringVar(&g.names, "names", "keep", "")
+		g.types = map[string]string{}
+		fset.Func("type", "", func(s string) error {
+			col, typ, ok := strings.Cut(s, "=")
+			if !ok || !strings.Contains(col, ".") || typ == "" {
+				return fmt.Errorf("--type wants table.column=TYPE, got %q", s)
+			}
+			g.types[col] = typ
+			return nil
+		})
 	case "diff":
 		fset.StringVar(&g.schema, "schema", "", "")
 		fset.StringVar(&g.to, "to", "", "")
@@ -196,6 +243,9 @@ func run(ctx context.Context, opts Options, args []string, stdout io.Writer) err
 			return usageError{"diff needs exactly one name, e.g. migrate diff add_avatar --schema schema.sql"}
 		}
 		return runDiff(ctx, opts, g, rest[0], stdout)
+	}
+	if cmd == "sync" {
+		return runSync(ctx, g, rest, stdout)
 	}
 	if len(rest) > 0 {
 		return usageError{fmt.Sprintf("unexpected argument %q", rest[0])}
@@ -516,4 +566,114 @@ func version() string {
 		return bi.Main.Version
 	}
 	return "dev"
+}
+
+func runSync(ctx context.Context, g globals, rest []string, stdout io.Writer) error {
+	drop := len(rest) == 1 && rest[0] == "drop"
+	status := len(rest) == 1 && rest[0] == "status"
+	if len(rest) > 0 && !drop && !status {
+		return usageError{fmt.Sprintf("unexpected argument %q", rest[0])}
+	}
+	if g.target == "" {
+		return usageError{"no target: pass --target or set SYNC_TARGET_URL"}
+	}
+	dst, dstDialect, err := dburl.Open(g.target)
+	if err != nil {
+		return fmt.Errorf("target: %w", err)
+	}
+	defer dst.Close()
+	if drop {
+		opts := datasync.Options{Target: dst, TargetDialect: dstDialect, Job: g.job}
+		if g.source != "" {
+			src, srcDialect, err := dburl.Open(g.source)
+			if err != nil {
+				return fmt.Errorf("source: %w", err)
+			}
+			defer src.Close()
+			opts.Source, opts.SourceDialect = src, srcDialect
+		}
+		if err := datasync.Drop(ctx, opts); err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "forgot job %s; the next sync copies every table again\n", g.job)
+		if g.source != "" {
+			fmt.Fprintln(stdout, "removed what sync added to the source to follow its changes")
+		}
+		return nil
+	}
+	if status {
+		st, err := datasync.Status(ctx, datasync.Options{Target: dst, TargetDialect: dstDialect, Job: g.job})
+		if err != nil {
+			return err
+		}
+		printSyncStatus(stdout, st)
+		return nil
+	}
+	if g.source == "" {
+		return usageError{"no source: pass --source or set SYNC_SOURCE_URL"}
+	}
+	names, err := datasync.ParseNames(g.names)
+	if err != nil {
+		return usageError{err.Error()}
+	}
+	src, srcDialect, err := dburl.Open(g.source)
+	if err != nil {
+		return fmt.Errorf("source: %w", err)
+	}
+	defer src.Close()
+	var tables []string
+	for t := range strings.SplitSeq(g.tables, ",") {
+		if t = strings.TrimSpace(t); t != "" {
+			tables = append(tables, t)
+		}
+	}
+	opts := datasync.Options{
+		Source: src, SourceDialect: srcDialect, SourceURL: g.source,
+		Target: dst, TargetDialect: dstDialect,
+		Tables: tables, Job: g.job, Batch: g.batch, Names: names, Types: g.types, Once: g.once,
+		Progress: func(p datasync.Progress) {
+			switch {
+			case p.Changes > 0:
+				fmt.Fprintf(stdout, "%s: applied %d changed rows\n", p.Table, p.Changes)
+			case p.Skipped:
+				fmt.Fprintf(stdout, "%s: already copied (%d rows)\n", p.Table, p.Rows)
+			case p.Done:
+				fmt.Fprintf(stdout, "%s: copied %d rows\n", p.Table, p.Rows)
+			}
+		},
+	}
+	if g.copyOnly {
+		err = datasync.Copy(ctx, opts)
+	} else {
+		err = datasync.Sync(ctx, opts)
+	}
+	if errors.Is(err, context.Canceled) {
+		return fmt.Errorf("%w; run the same command again to continue from the last committed page", err)
+	}
+	if err == nil && !g.once && !g.copyOnly {
+		fmt.Fprintln(stdout, "stopped; run the same command again to continue")
+	}
+	return err
+}
+
+func printSyncStatus(w io.Writer, st datasync.JobStatus) {
+	if len(st.Tables) == 0 && !st.Following {
+		fmt.Fprintf(w, "job %s has not run on this target\n", st.Job)
+		return
+	}
+	fmt.Fprintf(w, "job %s\n", st.Job)
+	width := len("changes")
+	for _, t := range st.Tables {
+		width = max(width, len(t.Table))
+	}
+	for _, t := range st.Tables {
+		state := "copying"
+		if t.Done {
+			state = "copied"
+		}
+		fmt.Fprintf(w, "  %-*s  %s, %d rows, %s\n", width, t.Table, state, t.Rows, t.Updated.Format(time.RFC3339))
+	}
+	if st.Following {
+		fmt.Fprintf(w, "  %-*s  %d changed rows applied, at %s, %s\n", width, "changes", st.Changes, st.Position, st.ChangesUpdated.Format(time.RFC3339))
+	}
 }

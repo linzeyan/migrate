@@ -26,7 +26,7 @@ build: ## Build the CLI into build/migrate
 	go build -o $(OUT)/migrate ./cmd/migrate
 
 test: ## All tests; needs docker for the server databases
-	scripts/with-dbs.sh go test -count=1 ./...
+	scripts/with-dbs.sh go test -count=1 -timeout 45m ./...
 
 # The last line lets .githooks/pre-push skip a tree that already passed.
 lint: ## Format and lint checks (run here and in pre-push, not in CI)

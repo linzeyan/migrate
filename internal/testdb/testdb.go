@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -100,8 +101,33 @@ func MustExec(t *testing.T, db *sql.DB, q string) {
 // into a failure.
 func Each(t *testing.T, fn func(t *testing.T, tg Target)) {
 	t.Helper()
-	t.Run("sqlite", func(t *testing.T) {
-		path := filepath.Join(t.TempDir(), "test.db")
+	names := []string{"sqlite"}
+	for _, srv := range servers {
+		names = append(names, srv.name)
+	}
+	for _, n := range names {
+		t.Run(n, func(t *testing.T) { fn(t, Open(t, n)) })
+	}
+}
+
+// EachPair runs fn for every ordered pair of the named engines, each side
+// its own isolated database, in subtests named "<src>_to_<dst>".
+func EachPair(t *testing.T, names []string, fn func(t *testing.T, src, dst Target)) {
+	t.Helper()
+	for _, s := range names {
+		for _, d := range names {
+			t.Run(s+"_to_"+d, func(t *testing.T) { fn(t, Open(t, s), Open(t, d)) })
+		}
+	}
+}
+
+// Open returns a new isolated database of the named engine ("sqlite",
+// "postgres", "mysql", …), skipping the test when the engine's
+// MIGRATE_TEST_*_URL is not set.
+func Open(t *testing.T, name string) Target {
+	t.Helper()
+	if name == "sqlite" {
+		path := filepath.Join(t.TempDir(), randHex()+".db")
 		raw := "sqlite://" + path
 		db, d, err := dburl.Open(raw)
 		if err != nil {
@@ -112,37 +138,38 @@ func Each(t *testing.T, fn func(t *testing.T, tg Target)) {
 		if _, err := exec.LookPath("sqlite3"); err == nil {
 			tg.client = "sqlite3 -bail '" + path + "'"
 		}
-		fn(t, tg)
-	})
-	for _, srv := range servers {
-		t.Run(srv.name, func(t *testing.T) {
-			raw := os.Getenv(srv.env)
-			if raw == "" {
-				if os.Getenv("MIGRATE_TEST_REQUIRE_ALL") != "" {
-					t.Fatal(srv.env + " is not set")
-				}
-				t.Skip(srv.env + " is not set")
-			}
-			admin, _, err := dburl.Open(raw)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { admin.Close() })
-			base, err := url.Parse(raw)
-			if err != nil {
-				t.Fatal(err)
-			}
-			id := "t_" + randHex()
-			u := srv.isolate(t, admin, base, id)
-			db, d, err := dburl.Open(u.String())
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { db.Close() })
-			fn(t, Target{Name: srv.name, DB: db, Dialect: d, URL: u.String(),
-				client: os.Getenv(srv.clientEnv), clientEnv: srv.clientEnv, prefix: srv.use(id)})
-		})
+		return tg
 	}
+	i := slices.IndexFunc(servers, func(s server) bool { return s.name == name })
+	if i < 0 {
+		t.Fatalf("testdb: unknown engine %q", name)
+	}
+	srv := servers[i]
+	raw := os.Getenv(srv.env)
+	if raw == "" {
+		if os.Getenv("MIGRATE_TEST_REQUIRE_ALL") != "" {
+			t.Fatal(srv.env + " is not set")
+		}
+		t.Skip(srv.env + " is not set")
+	}
+	admin, _, err := dburl.Open(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { admin.Close() })
+	base, err := url.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := "t_" + randHex()
+	u := srv.isolate(t, admin, base, id)
+	db, d, err := dburl.Open(u.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	return Target{Name: srv.name, DB: db, Dialect: d, URL: u.String(),
+		client: os.Getenv(srv.clientEnv), clientEnv: srv.clientEnv, prefix: srv.use(id)}
 }
 
 func randHex() string {
