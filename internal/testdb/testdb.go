@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/linzeyan/migrate"
@@ -19,6 +20,7 @@ type Target struct {
 	Name    string
 	DB      *sql.DB
 	Dialect migrate.Dialect
+	URL     string
 }
 
 type server struct {
@@ -27,16 +29,12 @@ type server struct {
 }
 
 var servers = []server{
-	{"postgres", "MIGRATE_TEST_POSTGRES_URL", func(t *testing.T, admin *sql.DB, base *url.URL, id string) *url.URL {
-		MustExec(t, admin, `CREATE SCHEMA `+id)
-		t.Cleanup(func() { _, _ = admin.Exec(`DROP SCHEMA IF EXISTS ` + id + ` CASCADE`) })
-		q := base.Query()
-		q.Set("search_path", id)
-		base.RawQuery = q.Encode()
-		return base
-	}},
+	{"postgres", "MIGRATE_TEST_POSTGRES_URL", isolatePostgres},
+	{"cockroachdb", "MIGRATE_TEST_COCKROACH_URL", isolatePostgres},
 	{"mysql", "MIGRATE_TEST_MYSQL_URL", isolateMySQL},
 	{"mariadb", "MIGRATE_TEST_MARIADB_URL", isolateMySQL},
+	{"tidb", "MIGRATE_TEST_TIDB_URL", isolateMySQL},
+	{"singlestore", "MIGRATE_TEST_SINGLESTORE_URL", isolateMySQL},
 	{"sqlserver", "MIGRATE_TEST_SQLSERVER_URL", func(t *testing.T, admin *sql.DB, base *url.URL, id string) *url.URL {
 		MustExec(t, admin, `CREATE DATABASE `+id)
 		t.Cleanup(func() {
@@ -48,6 +46,15 @@ var servers = []server{
 		base.RawQuery = q.Encode()
 		return base
 	}},
+}
+
+func isolatePostgres(t *testing.T, admin *sql.DB, base *url.URL, id string) *url.URL {
+	MustExec(t, admin, `CREATE SCHEMA `+id)
+	t.Cleanup(func() { _, _ = admin.Exec(`DROP SCHEMA IF EXISTS ` + id + ` CASCADE`) })
+	q := base.Query()
+	q.Set("search_path", id)
+	base.RawQuery = q.Encode()
+	return base
 }
 
 func isolateMySQL(t *testing.T, admin *sql.DB, base *url.URL, id string) *url.URL {
@@ -71,17 +78,21 @@ func MustExec(t *testing.T, db *sql.DB, q string) {
 func Each(t *testing.T, fn func(t *testing.T, tg Target)) {
 	t.Helper()
 	t.Run("sqlite", func(t *testing.T) {
-		db, d, err := dburl.Open("sqlite://" + filepath.Join(t.TempDir(), "test.db"))
+		raw := "sqlite://" + filepath.Join(t.TempDir(), "test.db")
+		db, d, err := dburl.Open(raw)
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { db.Close() })
-		fn(t, Target{"sqlite", db, d})
+		fn(t, Target{"sqlite", db, d, raw})
 	})
 	for _, srv := range servers {
 		t.Run(srv.name, func(t *testing.T) {
 			raw := os.Getenv(srv.env)
 			if raw == "" {
+				if why := skipped(srv.name); why != "" {
+					t.Skip(srv.name + ": " + why)
+				}
 				if os.Getenv("MIGRATE_TEST_REQUIRE_ALL") != "" {
 					t.Fatal(srv.env + " is not set")
 				}
@@ -102,7 +113,7 @@ func Each(t *testing.T, fn func(t *testing.T, tg Target)) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { db.Close() })
-			fn(t, Target{srv.name, db, d})
+			fn(t, Target{srv.name, db, d, u.String()})
 		})
 	}
 }
@@ -111,4 +122,13 @@ func randHex() string {
 	b := make([]byte, 6)
 	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
+}
+
+func skipped(name string) string {
+	for _, entry := range strings.Split(os.Getenv("MIGRATE_TEST_SKIP"), ",") {
+		if n, why, _ := strings.Cut(entry, "="); n == name {
+			return why
+		}
+	}
+	return ""
 }

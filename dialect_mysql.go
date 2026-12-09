@@ -9,7 +9,8 @@ import (
 
 type mysql struct{ common }
 
-func (mysql) Name() string { return "mysql" }
+func (mysql) Name() string   { return "mysql" }
+func (mysql) Family() string { return "mysql" }
 
 func (mysql) createTableSQL(t string) string {
 	return `CREATE TABLE IF NOT EXISTS ` + t + ` (
@@ -22,12 +23,12 @@ func (mysql) createTableSQL(t string) string {
 )`
 }
 
-func (mysql) placeholder(int) string   { return "?" }
-func (mysql) beginSQL() string         { return "START TRANSACTION" }
-func (mysql) transactionalDDL() bool   { return false }
-func (mysql) lockName(t string) string { return fmt.Sprintf("migrate:%x", lockKey(t)) }
+func (mysql) placeholder(int) string                           { return "?" }
+func (mysql) beginSQL() string                                 { return "START TRANSACTION" }
+func (mysql) transactionalDDL(context.Context, *sql.Conn) bool { return false }
+func (mysql) lockName(t string) string                         { return fmt.Sprintf("migrate:%x", lockKey(t)) }
 
-func (d mysql) lock(ctx context.Context, conn *sql.Conn, table string) (func(context.Context) error, error) {
+func (d mysql) lock(ctx context.Context, _ *sql.DB, conn *sql.Conn, table string) (func(context.Context) error, error) {
 	name := d.lockName(table)
 	for {
 		var got sql.NullInt64
@@ -47,7 +48,7 @@ func (d mysql) lock(ctx context.Context, conn *sql.Conn, table string) (func(con
 	}, nil
 }
 
-func (mysql) dropAllTables(ctx context.Context, conn *sql.Conn) error {
+func (mysql) dropAllTables(ctx context.Context, conn *sql.Conn, _ string) error {
 	names, err := queryStrings(ctx, conn,
 		`SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'`)
 	if err != nil || len(names) == 0 {

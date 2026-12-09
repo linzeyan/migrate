@@ -248,7 +248,7 @@ func (m *Migrator) Refresh(ctx context.Context) ([]Result, error) {
 func (m *Migrator) Fresh(ctx context.Context) ([]Result, error) {
 	var res []Result
 	err := m.session(ctx, func(conn *sql.Conn) (err error) {
-		if err := m.d.dropAllTables(ctx, conn); err != nil {
+		if err := m.d.dropAllTables(ctx, conn, m.table); err != nil {
 			return fmt.Errorf("drop tables: %w", err)
 		}
 		if _, err := conn.ExecContext(ctx, `DROP TABLE IF EXISTS `+m.table); err != nil {
@@ -343,7 +343,7 @@ func (m *Migrator) withConn(ctx context.Context, fn func(*sql.Conn) error) error
 
 func (m *Migrator) session(ctx context.Context, fn func(*sql.Conn) error) error {
 	return m.withConn(ctx, func(conn *sql.Conn) error {
-		unlock, err := m.d.lock(ctx, conn, m.table)
+		unlock, err := m.d.lock(ctx, m.db, conn, m.table)
 		if err != nil {
 			return err
 		}
@@ -498,9 +498,10 @@ func (m *Migrator) apply(ctx context.Context, conn *sql.Conn, mig *Migration, di
 	}
 	start := time.Now()
 	res := Result{Version: mig.Version, Name: mig.Name, Direction: dir}
+	txDDL := m.d.transactionalDDL(ctx, conn)
 
 	if sec.NoTransaction {
-		if err := m.execAll(ctx, conn, mig, dir, sec); err != nil {
+		if err := m.execAll(ctx, conn, mig, dir, sec, txDDL); err != nil {
 			return res, false, err
 		}
 		res.Duration = time.Since(start)
@@ -529,7 +530,7 @@ func (m *Migrator) apply(ctx context.Context, conn *sql.Conn, mig *Migration, di
 		rollback()
 		return res, false, nil
 	}
-	if err := m.execAll(ctx, conn, mig, dir, sec); err != nil {
+	if err := m.execAll(ctx, conn, mig, dir, sec, txDDL); err != nil {
 		rollback()
 		return res, false, err
 	}
@@ -546,7 +547,7 @@ func (m *Migrator) apply(ctx context.Context, conn *sql.Conn, mig *Migration, di
 	return res, true, nil
 }
 
-func (m *Migrator) execAll(ctx context.Context, conn *sql.Conn, mig *Migration, dir Direction, sec *Section) error {
+func (m *Migrator) execAll(ctx context.Context, conn *sql.Conn, mig *Migration, dir Direction, sec *Section, txDDL bool) error {
 	fail := func(i int, stmt string, err error) error {
 		if cerr := ctx.Err(); cerr != nil && !errors.Is(err, cerr) {
 			err = fmt.Errorf("%w (%v)", cerr, err)
@@ -559,7 +560,7 @@ func (m *Migrator) execAll(ctx context.Context, conn *sql.Conn, mig *Migration, 
 			switch {
 			case sec.NoTransaction:
 				e.Partial, e.PartialReason = true, "NoTransaction"
-			case !m.d.transactionalDDL():
+			case !txDDL:
 				e.Partial, e.PartialReason = true, m.d.Name()+" commits DDL implicitly"
 			}
 		}

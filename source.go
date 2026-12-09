@@ -168,7 +168,7 @@ func Parse(content string, d Dialect) (*Migration, error) {
 		inBlock    bool
 		sawUp      bool
 		statements *[]string
-		lex        = lexer{dialect: d.Name()}
+		lex        = lexer{dialect: d.Family()}
 	)
 	flush := func() {
 		s := strings.TrimSpace(buf.String())

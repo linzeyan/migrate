@@ -9,7 +9,8 @@ import (
 
 type sqlserver struct{ common }
 
-func (sqlserver) Name() string { return "sqlserver" }
+func (sqlserver) Name() string   { return "sqlserver" }
+func (sqlserver) Family() string { return "sqlserver" }
 
 func (sqlserver) createTableSQL(t string) string {
 	return `IF OBJECT_ID(N'` + t + `', N'U') IS NULL
@@ -32,7 +33,7 @@ func (sqlserver) isBatchSeparator(line string) bool {
 	return strings.EqualFold(strings.TrimSuffix(line, ";"), "GO")
 }
 
-func (sqlserver) lock(ctx context.Context, conn *sql.Conn, table string) (func(context.Context) error, error) {
+func (sqlserver) lock(ctx context.Context, _ *sql.DB, conn *sql.Conn, table string) (func(context.Context) error, error) {
 	resource := fmt.Sprintf("migrate:%x", lockKey(table))
 	var rc int
 	err := conn.QueryRowContext(ctx, `DECLARE @rc INT;
@@ -50,7 +51,7 @@ SELECT @rc`, resource).Scan(&rc)
 	}, nil
 }
 
-func (sqlserver) dropAllTables(ctx context.Context, conn *sql.Conn) error {
+func (sqlserver) dropAllTables(ctx context.Context, conn *sql.Conn, _ string) error {
 	fks, err := queryStrings(ctx, conn, `SELECT 'ALTER TABLE ' + QUOTENAME(s.name) + '.' + QUOTENAME(t.name) +
 	' DROP CONSTRAINT ' + QUOTENAME(fk.name)
 FROM sys.foreign_keys fk

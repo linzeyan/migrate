@@ -42,8 +42,10 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// ErrUnsupported is returned for dialects diff cannot handle (SQL Server).
-var ErrUnsupported = errors.New("schema diff supports postgres, mysql and sqlite only")
+// ErrUnsupported is returned for dialects diff cannot handle: SQL Server,
+// which Atlas's open-source module has no driver for, and SingleStore, which
+// has not been verified with it.
+var ErrUnsupported = errors.New("schema diff does not support SQL Server or SingleStore")
 
 // Options configures Generate.
 type Options struct {
@@ -151,8 +153,8 @@ func onlyOnOneSide(current, desired []string) []string {
 
 func (e *engine) others(ctx context.Context, conn *sql.Conn, name string) ([]string, error) {
 	var q string
-	switch e.dialect {
-	case migrate.Postgres:
+	switch e.family {
+	case "postgres":
 		q = `SELECT CASE c.relkind WHEN 'm' THEN 'materialized view ' ELSE 'view ' END || c.relname
 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE n.nspname = $1 AND c.relkind IN ('v', 'm')
@@ -165,7 +167,7 @@ UNION ALL
 SELECT 'trigger ' || t.tgname || ' on ' || c.relname
 FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE n.nspname = $1 AND NOT t.tgisinternal`
-	case migrate.MySQL:
+	case "mysql":
 		q = `SELECT CONCAT('view ', table_name) FROM information_schema.views WHERE table_schema = ?
 UNION ALL
 SELECT CONCAT(LOWER(routine_type), ' ', routine_name) FROM information_schema.routines WHERE routine_schema = ?
@@ -177,10 +179,10 @@ SELECT CONCAT('event ', event_name) FROM information_schema.events WHERE event_s
 		q = `SELECT type || ' ' || name FROM sqlite_master WHERE type IN ('view', 'trigger') AND name NOT LIKE 'sqlite_%'`
 	}
 	args := []any{}
-	switch e.dialect {
-	case migrate.Postgres:
+	switch e.family {
+	case "postgres":
 		args = []any{name}
-	case migrate.MySQL:
+	case "mysql":
 		args = []any{name, name, name, name}
 	}
 	rows, err := conn.QueryContext(ctx, q, args...)
@@ -244,10 +246,10 @@ func (t dbTarget) inspect(ctx context.Context, e *engine) (*snapshot, error) {
 	}
 	defer conn.Close()
 	var name string
-	switch e.dialect {
-	case migrate.Postgres:
+	switch e.family {
+	case "postgres":
 		err = conn.QueryRowContext(ctx, `SELECT current_schema()`).Scan(&name)
-	case migrate.MySQL:
+	case "mysql":
 		err = conn.QueryRowContext(ctx, `SELECT DATABASE()`).Scan(&name)
 	default:
 		name = "main"
@@ -275,6 +277,7 @@ func replay(ctx context.Context, conn *sql.Conn, m *migrate.Migration) error {
 
 type engine struct {
 	dialect migrate.Dialect
+	family  string
 	dev     *sql.DB
 	table   string
 	tmpDir  string
@@ -288,13 +291,16 @@ func newEngine(opts Options) (*engine, error) {
 	if i := strings.LastIndexByte(table, '.'); i >= 0 {
 		table = table[i+1:]
 	}
-	e := &engine{dialect: opts.Dialect, dev: opts.Dev, table: table}
-	switch opts.Dialect {
-	case migrate.Postgres, migrate.MySQL:
+	if opts.Dialect == nil || opts.Dialect == migrate.SingleStore {
+		return nil, ErrUnsupported
+	}
+	e := &engine{dialect: opts.Dialect, family: opts.Dialect.Family(), dev: opts.Dev, table: table}
+	switch opts.Dialect.Family() {
+	case "postgres", "mysql":
 		if opts.Dev == nil {
 			return nil, errors.New("a dev database is required")
 		}
-	case migrate.SQLite:
+	case "sqlite":
 		dir, err := os.MkdirTemp("", "migrate-diff-")
 		if err != nil {
 			return nil, err
@@ -313,10 +319,10 @@ func (e *engine) close() {
 }
 
 func (e *engine) driver(q schema.ExecQuerier) (atlasmigrate.Driver, error) {
-	switch e.dialect {
-	case migrate.Postgres:
+	switch e.family {
+	case "postgres":
 		return postgres.Open(q)
-	case migrate.MySQL:
+	case "mysql":
 		return mysql.Open(q)
 	default:
 		return sqlite.Open(q)
@@ -328,7 +334,11 @@ func (e *engine) inspectSchema(ctx context.Context, conn *sql.Conn, name string)
 	if err != nil {
 		return nil, err
 	}
-	s, err := drv.InspectSchema(ctx, name, &schema.InspectOptions{Exclude: []string{e.table}})
+	exclude := []string{e.table}
+	if e.dialect == migrate.CockroachDB {
+		exclude = append(exclude, e.table+"_lock")
+	}
+	s, err := drv.InspectSchema(ctx, name, &schema.InspectOptions{Exclude: exclude})
 	if err != nil {
 		return nil, err
 	}
@@ -340,7 +350,7 @@ func (e *engine) inspectSchema(ctx context.Context, conn *sql.Conn, name string)
 }
 
 func (e *engine) scratch(ctx context.Context, fill func(context.Context, *sql.Conn) error) (*snapshot, error) {
-	if e.dialect == migrate.SQLite {
+	if e.family == "sqlite" {
 		return e.scratchSQLite(ctx, fill)
 	}
 	conn, err := e.dev.Conn(ctx)
@@ -353,7 +363,7 @@ func (e *engine) scratch(ctx context.Context, fill func(context.Context, *sql.Co
 	name := "migrate_dev_" + hex.EncodeToString(b)
 
 	create, use, drop := `CREATE SCHEMA `+name, `SET search_path TO `+name, `DROP SCHEMA IF EXISTS `+name+` CASCADE`
-	if e.dialect == migrate.MySQL {
+	if e.family == "mysql" {
 		create, use, drop = `CREATE DATABASE `+name, `USE `+name, `DROP DATABASE IF EXISTS `+name
 	}
 	if _, err := conn.ExecContext(ctx, create); err != nil {
@@ -394,7 +404,7 @@ func (e *engine) scratchSQLite(ctx context.Context, fill func(context.Context, *
 func (e *engine) plan(ctx context.Context, from, to *schema.Schema) ([]string, bool, error) {
 	var drv atlasmigrate.Driver
 	var err error
-	if e.dialect == migrate.SQLite {
+	if e.family == "sqlite" {
 		db, oerr := sql.Open("sqlite", filepath.Join(e.tmpDir, "plan.db"))
 		if oerr != nil {
 			return nil, false, oerr
@@ -411,8 +421,29 @@ func (e *engine) plan(ctx context.Context, from, to *schema.Schema) ([]string, b
 	if err != nil {
 		return nil, false, fmt.Errorf("diff: %w", err)
 	}
+	changes = slices.DeleteFunc(changes, func(c schema.Change) bool {
+		_, ok := c.(*schema.ModifySchema)
+		return ok
+	})
 	if len(changes) == 0 {
 		return nil, true, nil
+	}
+	if e.dialect == migrate.CockroachDB {
+		for _, c := range changes {
+			if mt, ok := c.(*schema.ModifyTable); ok {
+				slices.SortStableFunc(mt.Changes, func(a, b schema.Change) int {
+					_, aCol := a.(*schema.AddColumn)
+					_, bCol := b.(*schema.AddColumn)
+					switch {
+					case aCol && !bCol:
+						return -1
+					case bCol && !aCol:
+						return 1
+					}
+					return 0
+				})
+			}
+		}
 	}
 	p, err := drv.PlanChanges(ctx, "", changes, func(o *atlasmigrate.PlanOptions) {
 		q := ""
@@ -423,7 +454,11 @@ func (e *engine) plan(ctx context.Context, from, to *schema.Schema) ([]string, b
 	}
 	out := make([]string, 0, len(p.Changes))
 	for _, c := range p.Changes {
-		out = append(out, c.Cmd)
+		cmd := c.Cmd
+		if e.dialect == migrate.CockroachDB {
+			cmd = strings.ReplaceAll(cmd, " NO INHERIT", "")
+		}
+		out = append(out, cmd)
 	}
 	return out, p.Transactional, nil
 }

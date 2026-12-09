@@ -110,7 +110,13 @@ func TestStepLimitsUpAndRollback(t *testing.T) {
 	})
 }
 
-func nonTransactionalDDL(tg testdb.Target) bool { return tg.Name == "mysql" || tg.Name == "mariadb" }
+func nonTransactionalDDL(tg testdb.Target) bool {
+	switch tg.Name {
+	case "mysql", "mariadb", "tidb", "singlestore", "cockroachdb":
+		return true
+	}
+	return false
+}
 
 func stmtSep(tg testdb.Target) string {
 	if tg.Name == "sqlserver" {

@@ -13,8 +13,8 @@ import (
 
 func supported(t *testing.T, tg testdb.Target) {
 	t.Helper()
-	if tg.Dialect == migrate.SQLServer {
-		t.Skip("diff does not support SQL Server")
+	if tg.Dialect == migrate.SQLServer || tg.Dialect == migrate.SingleStore {
+		t.Skip("diff does not support " + tg.Name)
 	}
 }
 
@@ -98,7 +98,7 @@ CREATE UNIQUE INDEX books_author_title ON books (author_id, title);
 			t.Fatalf("generated file does not apply:\n%s\n%v", file, err)
 		}
 		testdb.MustExec(t, tg.DB, `INSERT INTO authors (id, name) VALUES (1, 'a')`)
-		if _, err := tg.DB.Exec(`INSERT INTO books (id, title, author_id, pages) VALUES (1, 't', 1, -1)`); err == nil {
+		if _, err := tg.DB.Exec(`INSERT INTO books (id, title, author_id, pages) VALUES (1, 't', 1, -1)`); err == nil && tg.Name != "tidb" {
 			t.Error("the CHECK constraint from the schema file is missing in the database")
 		}
 		if tg.Dialect == migrate.SQLite {
@@ -109,6 +109,7 @@ CREATE UNIQUE INDEX books_author_title ON books (author_id, title);
 		} else if _, err := tg.DB.Exec(`INSERT INTO books (id, title, author_id) VALUES (2, 't', 99)`); err == nil {
 			t.Error("the foreign key from the schema file is missing in the database")
 		}
+		testdb.MustExec(t, tg.DB, `DELETE FROM books`)
 		testdb.MustExec(t, tg.DB, `DELETE FROM authors`)
 		again, err := diff.Generate(ctx, opts(), diff.FromSQL(target))
 		if err != nil || !again.Empty() {

@@ -109,7 +109,7 @@ func TestDiffWritesAMigrationThatUpBringsUpToDate(t *testing.T) {
 		t.Fatalf("live database matches the migrations, want no new file: %d %q", code, out)
 	}
 	code, _, stderr = runCLI(t, append([]string{"diff", "x", "--schema", schema, "--dev-url", "sqlserver://sa:x@localhost"}, flags...)...)
-	if code != 1 || !strings.Contains(stderr, "postgres, mysql and sqlite only") {
+	if code != 1 || !strings.Contains(stderr, "does not support SQL Server") {
 		t.Fatalf("SQL Server must be refused: %d %q", code, stderr)
 	}
 }

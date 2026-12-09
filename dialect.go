@@ -9,18 +9,23 @@ import (
 )
 
 // Dialect holds the SQL that differs between databases. Use one of the
-// package-level values: Postgres, MySQL, SQLServer, SQLite.
+// package-level values: Postgres, CockroachDB, MySQL, TiDB,
+// SingleStore, SQLServer, SQLite.
 type Dialect interface {
-	// Name is the dialect's short name, e.g. "postgres".
+	// Name is the dialect's short name, e.g. "postgres", "tidb".
 	Name() string
+	// Family is the SQL family the dialect speaks: "postgres", "mysql",
+	// "sqlserver" or "sqlite". Compatible engines share their family's
+	// syntax and drivers.
+	Family() string
 
 	createTableSQL(table string) string
 	placeholder(n int) string
 	beginSQL() string
 	rollbackSQL() string
-	transactionalDDL() bool
-	lock(ctx context.Context, conn *sql.Conn, table string) (unlock func(context.Context) error, err error)
-	dropAllTables(ctx context.Context, conn *sql.Conn) error
+	transactionalDDL(ctx context.Context, conn *sql.Conn) bool
+	lock(ctx context.Context, db *sql.DB, conn *sql.Conn, table string) (unlock func(context.Context) error, err error)
+	dropAllTables(ctx context.Context, conn *sql.Conn, table string) error
 	isBatchSeparator(trimmedLine string) bool
 	splitsOnSemicolon() bool
 }
@@ -40,14 +45,15 @@ var (
 
 type common struct{}
 
-func (common) rollbackSQL() string          { return "ROLLBACK" }
-func (common) transactionalDDL() bool       { return true }
-func (common) isBatchSeparator(string) bool { return false }
-func (common) splitsOnSemicolon() bool      { return true }
+func (common) rollbackSQL() string                              { return "ROLLBACK" }
+func (common) transactionalDDL(context.Context, *sql.Conn) bool { return true }
+func (common) isBatchSeparator(string) bool                     { return false }
+func (common) splitsOnSemicolon() bool                          { return true }
 
 type postgres struct{ common }
 
-func (postgres) Name() string { return "postgres" }
+func (postgres) Name() string   { return "postgres" }
+func (postgres) Family() string { return "postgres" }
 
 func (postgres) createTableSQL(t string) string {
 	return `CREATE TABLE IF NOT EXISTS ` + t + ` (
@@ -63,9 +69,12 @@ func (postgres) createTableSQL(t string) string {
 func (postgres) placeholder(n int) string { return fmt.Sprintf("$%d", n) }
 func (postgres) beginSQL() string         { return "BEGIN" }
 
-func (postgres) lock(ctx context.Context, conn *sql.Conn, table string) (func(context.Context) error, error) {
+func (postgres) lock(ctx context.Context, _ *sql.DB, conn *sql.Conn, table string) (func(context.Context) error, error) {
 	key := lockKey(table)
 	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock($1)`, key); err != nil {
+		if strings.Contains(err.Error(), "pg_advisory_lock") {
+			return nil, fmt.Errorf("acquire advisory lock: %w (CockroachDB has none: use a cockroachdb:// URL or migrate.CockroachDB)", err)
+		}
 		return nil, fmt.Errorf("acquire advisory lock: %w", err)
 	}
 	return func(ctx context.Context) error {
@@ -74,7 +83,7 @@ func (postgres) lock(ctx context.Context, conn *sql.Conn, table string) (func(co
 	}, nil
 }
 
-func (postgres) dropAllTables(ctx context.Context, conn *sql.Conn) error {
+func (postgres) dropAllTables(ctx context.Context, conn *sql.Conn, _ string) error {
 	names, err := queryStrings(ctx, conn,
 		`SELECT quote_ident(tablename) FROM pg_tables WHERE schemaname = current_schema()`)
 	if err != nil || len(names) == 0 {
@@ -86,7 +95,8 @@ func (postgres) dropAllTables(ctx context.Context, conn *sql.Conn) error {
 
 type sqlite struct{ common }
 
-func (sqlite) Name() string { return "sqlite" }
+func (sqlite) Name() string   { return "sqlite" }
+func (sqlite) Family() string { return "sqlite" }
 
 func (sqlite) createTableSQL(t string) string {
 	return `CREATE TABLE IF NOT EXISTS ` + t + ` (
@@ -103,11 +113,11 @@ func (sqlite) placeholder(int) string { return "?" }
 
 func (sqlite) beginSQL() string { return "BEGIN IMMEDIATE" }
 
-func (sqlite) lock(context.Context, *sql.Conn, string) (func(context.Context) error, error) {
+func (sqlite) lock(context.Context, *sql.DB, *sql.Conn, string) (func(context.Context) error, error) {
 	return func(context.Context) error { return nil }, nil
 }
 
-func (sqlite) dropAllTables(ctx context.Context, conn *sql.Conn) error {
+func (sqlite) dropAllTables(ctx context.Context, conn *sql.Conn, _ string) error {
 	names, err := queryStrings(ctx, conn,
 		`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`)
 	if err != nil {
@@ -137,8 +147,8 @@ func lockKey(table string) int64 {
 	return int64(h.Sum64())
 }
 
-func queryStrings(ctx context.Context, conn *sql.Conn, q string) ([]string, error) {
-	rows, err := conn.QueryContext(ctx, q)
+func queryStrings(ctx context.Context, conn *sql.Conn, q string, args ...any) ([]string, error) {
+	rows, err := conn.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}

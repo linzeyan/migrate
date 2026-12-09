@@ -5,12 +5,14 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"testing"
 	"testing/fstest"
 	"time"
 
 	"github.com/linzeyan/migrate"
+	"github.com/linzeyan/migrate/dburl"
 	"github.com/linzeyan/migrate/internal/testdb"
 )
 
@@ -108,7 +110,7 @@ func TestGolangMigrateHistoryTableGetsAClearError(t *testing.T) {
 }
 
 func falseLiteral(tg testdb.Target) string {
-	if tg.Name == "postgres" {
+	if tg.Dialect.Family() == "postgres" {
 		return "false"
 	}
 	return "0"
@@ -142,12 +144,12 @@ func TestCustomHistoryTablesAreIndependent(t *testing.T) {
 
 func TestFreshClearsASchemaQualifiedHistoryTable(t *testing.T) {
 	testdb.Each(t, func(t *testing.T, tg testdb.Target) {
-		if tg.Name != "postgres" && tg.Name != "sqlserver" {
+		if tg.Dialect.Family() != "postgres" && tg.Name != "sqlserver" {
 			t.Skip("schemas inside one database: PostgreSQL and SQL Server")
 		}
 		testdb.MustExec(t, tg.DB, `CREATE SCHEMA meta`)
 		t.Cleanup(func() {
-			if tg.Name == "postgres" {
+			if tg.Dialect.Family() == "postgres" {
 				_, _ = tg.DB.Exec(`DROP SCHEMA meta CASCADE`)
 			} else {
 				_, _ = tg.DB.Exec(`DROP TABLE IF EXISTS meta.history`)
@@ -290,7 +292,11 @@ GO
 `,
 	}
 	bodies["mariadb"] = bodies["mysql"]
+	bodies["cockroachdb"] = bodies["postgres"]
 	testdb.Each(t, func(t *testing.T, tg testdb.Target) {
+		if tg.Name == "tidb" || tg.Name == "singlestore" {
+			t.Skip(tg.Name + " has no triggers")
+		}
 		ctx := context.Background()
 		fsys := fstest.MapFS{"1_trigger.sql": {Data: []byte("-- +migrate Up\n" + bodies[tg.Name] + "-- +migrate Down\nDROP TABLE a;\n")}}
 		if _, err := newMigrator(t, tg, fsys).Up(ctx, 0); err != nil {
@@ -319,6 +325,39 @@ END;`, "DROP TABLE a;")}
 		}
 		if tableExists(t, tg, "a") {
 			t.Fatal("the failed migration must roll back its CREATE TABLE")
+		}
+	})
+}
+
+func TestCockroachRollsBackDDLWhenAutocommitBeforeDDLIsOff(t *testing.T) {
+	testdb.Each(t, func(t *testing.T, tg testdb.Target) {
+		if tg.Name != "cockroachdb" {
+			t.Skip("CockroachDB-only setting")
+		}
+		u, err := url.Parse(tg.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q := u.Query()
+		q.Set("autocommit_before_ddl", "false")
+		u.RawQuery = q.Encode()
+		db, d, err := dburl.Open(u.String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		fsys := fstest.MapFS{"1_a.sql": file("CREATE TABLE a (id INT);\nCREATE TABLE broken (id INT;", "DROP TABLE a;")}
+		m, err := migrate.New(db, d, fsys, migrate.Config{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = m.Up(context.Background(), 0)
+		var me *migrate.MigrationError
+		if !errors.As(err, &me) || me.Partial {
+			t.Fatalf("with autocommit_before_ddl=false the failure must not be reported as partial: %v", err)
+		}
+		if tableExists(t, tg, "a") {
+			t.Fatal("statement 1 must be rolled back with the failed migration")
 		}
 	})
 }
