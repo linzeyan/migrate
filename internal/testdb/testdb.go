@@ -8,7 +8,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/linzeyan/migrate"
@@ -34,7 +33,6 @@ var servers = []server{
 	{"mysql", "MIGRATE_TEST_MYSQL_URL", isolateMySQL},
 	{"mariadb", "MIGRATE_TEST_MARIADB_URL", isolateMySQL},
 	{"tidb", "MIGRATE_TEST_TIDB_URL", isolateMySQL},
-	{"singlestore", "MIGRATE_TEST_SINGLESTORE_URL", isolateMySQL},
 	{"sqlserver", "MIGRATE_TEST_SQLSERVER_URL", func(t *testing.T, admin *sql.DB, base *url.URL, id string) *url.URL {
 		MustExec(t, admin, `CREATE DATABASE `+id)
 		t.Cleanup(func() {
@@ -90,9 +88,6 @@ func Each(t *testing.T, fn func(t *testing.T, tg Target)) {
 		t.Run(srv.name, func(t *testing.T) {
 			raw := os.Getenv(srv.env)
 			if raw == "" {
-				if why := skipped(srv.name); why != "" {
-					t.Skip(srv.name + ": " + why)
-				}
 				if os.Getenv("MIGRATE_TEST_REQUIRE_ALL") != "" {
 					t.Fatal(srv.env + " is not set")
 				}
@@ -122,13 +117,4 @@ func randHex() string {
 	b := make([]byte, 6)
 	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
-}
-
-func skipped(name string) string {
-	for _, entry := range strings.Split(os.Getenv("MIGRATE_TEST_SKIP"), ",") {
-		if n, why, _ := strings.Cut(entry, "="); n == name {
-			return why
-		}
-	}
-	return ""
 }

@@ -43,9 +43,8 @@ import (
 )
 
 // ErrUnsupported is returned for dialects diff cannot handle: SQL Server,
-// which Atlas's open-source module has no driver for, and SingleStore, which
-// has not been verified with it.
-var ErrUnsupported = errors.New("schema diff does not support SQL Server or SingleStore")
+// which Atlas's open-source module has no driver for.
+var ErrUnsupported = errors.New("schema diff does not support SQL Server")
 
 // Options configures Generate.
 type Options struct {
@@ -291,7 +290,7 @@ func newEngine(opts Options) (*engine, error) {
 	if i := strings.LastIndexByte(table, '.'); i >= 0 {
 		table = table[i+1:]
 	}
-	if opts.Dialect == nil || opts.Dialect == migrate.SingleStore {
+	if opts.Dialect == nil {
 		return nil, ErrUnsupported
 	}
 	e := &engine{dialect: opts.Dialect, family: opts.Dialect.Family(), dev: opts.Dev, table: table}

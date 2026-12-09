@@ -112,7 +112,7 @@ func TestStepLimitsUpAndRollback(t *testing.T) {
 
 func nonTransactionalDDL(tg testdb.Target) bool {
 	switch tg.Name {
-	case "mysql", "mariadb", "tidb", "singlestore", "cockroachdb":
+	case "mysql", "mariadb", "tidb", "cockroachdb":
 		return true
 	}
 	return false

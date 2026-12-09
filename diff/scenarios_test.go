@@ -13,7 +13,7 @@ import (
 
 func supported(t *testing.T, tg testdb.Target) {
 	t.Helper()
-	if tg.Dialect == migrate.SQLServer || tg.Dialect == migrate.SingleStore {
+	if tg.Dialect == migrate.SQLServer {
 		t.Skip("diff does not support " + tg.Name)
 	}
 }

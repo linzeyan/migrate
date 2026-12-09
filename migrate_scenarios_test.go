@@ -294,7 +294,7 @@ GO
 	bodies["mariadb"] = bodies["mysql"]
 	bodies["cockroachdb"] = bodies["postgres"]
 	testdb.Each(t, func(t *testing.T, tg testdb.Target) {
-		if tg.Name == "tidb" || tg.Name == "singlestore" {
+		if tg.Name == "tidb" {
 			t.Skip(tg.Name + " has no triggers")
 		}
 		ctx := context.Background()

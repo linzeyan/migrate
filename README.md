@@ -5,17 +5,17 @@ It borrows the parts of Laravel and EF Core migrations that make day-to-day
 work pleasant — batches, `status`, `make`, `fresh`, migrations generated from
 a schema diff — and has no "dirty" state to clean up by hand.
 
-| | PostgreSQL | CockroachDB | MySQL / MariaDB | TiDB | SingleStore | SQL Server | SQLite |
-|---|---|---|---|---|---|---|---|
-| SQL and Go migrations | ✓ | ✓ | ✓ | ✓ | ✓ ³ | ✓ | ✓ |
-| Failed migration fully rolled back | ✓ | DML only ¹ ⁴ | DML only ¹ | DML only ¹ | DML only ¹ | ✓ | ✓ |
-| `migrate diff` | ✓ | ✓ | ✓ | ✓ | — ² | — ² | ✓ |
+| | PostgreSQL | CockroachDB | MySQL / MariaDB | TiDB | SQL Server | SQLite |
+|---|---|---|---|---|---|---|
+| SQL and Go migrations | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Failed migration fully rolled back | ✓ | DML only ¹ ³ | DML only ¹ | DML only ¹ | ✓ | ✓ |
+| `migrate diff` | ✓ | ✓ | ✓ | ✓ | — ² | ✓ |
 
 ¹ These engines commit DDL implicitly; the error says which statements may
 already be applied. ² The diff engine (Atlas, open-source edition) has no
-driver for them. ³ Tested only in CI: the SingleStore image needs an x86-64
-CPU with AVX2. ⁴ CockroachDB commits the transaction before DDL by default;
-add `autocommit_before_ddl=false` to the URL to roll DDL back as well.
+SQL Server driver. ³ CockroachDB commits the transaction before DDL by
+default; add `autocommit_before_ddl=false` to the URL to roll DDL back as
+well.
 
 CockroachDB has no advisory locks, so runners take a lease on a row in a
 `<table>_lock` table that migrate creates next to the history table. TiDB
@@ -65,7 +65,7 @@ DROP TABLE users;
 export DATABASE_URL=postgres://app:secret@localhost:5432/app?sslmode=disable
 # mysql://app:secret@localhost:3306/app          (MySQL and MariaDB)
 # cockroachdb://                                  (same form as postgres://)
-# tidb://, singlestore://                         (same form as mysql://)
+# tidb://                                         (same form as mysql://)
 # sqlserver://app:secret@localhost:1433?database=app
 # sqlite:///absolute/path/app.db, sqlite://relative/app.db
 

@@ -21,7 +21,7 @@ import (
 //	postgres://user:pass@host:5432/db?sslmode=disable   (also postgresql://)
 //	cockroachdb://user:pass@host:26257/db                (also cockroach://, crdb://)
 //	mysql://user:pass@host:3306/db                      (also mariadb://; parseTime is forced on)
-//	tidb://user:pass@host:4000/db, singlestore://user:pass@host:3306/db
+//	tidb://user:pass@host:4000/db
 //	sqlserver://user:pass@host:1433?database=db         (also mssql://)
 //	sqlite:///absolute/path.db, sqlite://relative.db    (busy_timeout defaults to 10s)
 func Open(url string) (*sql.DB, migrate.Dialect, error) {
@@ -35,7 +35,6 @@ func Open(url string) (*sql.DB, migrate.Dialect, error) {
 	}
 	myDialects := map[string]migrate.Dialect{
 		"mysql": migrate.MySQL, "mariadb": migrate.MySQL, "tidb": migrate.TiDB,
-		"singlestore": migrate.SingleStore, "memsql": migrate.SingleStore,
 	}
 	if d, ok := pgDialects[strings.ToLower(scheme)]; ok {
 		db, err := sql.Open("pgx", "postgres:"+rest)
@@ -68,7 +67,7 @@ func Open(url string) (*sql.DB, migrate.Dialect, error) {
 		db, err := sql.Open("sqlite", path)
 		return db, migrate.SQLite, err
 	}
-	return nil, nil, fmt.Errorf("unsupported database scheme %q (supported: postgres, cockroachdb, mysql, mariadb, tidb, singlestore, sqlserver, sqlite)", scheme)
+	return nil, nil, fmt.Errorf("unsupported database scheme %q (supported: postgres, cockroachdb, mysql, mariadb, tidb, sqlserver, sqlite)", scheme)
 }
 
 func mysqlDSN(raw string) (string, error) {

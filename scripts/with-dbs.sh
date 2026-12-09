@@ -6,8 +6,7 @@
 #
 # Needs docker. Already-set MIGRATE_TEST_*_URL variables are kept and no
 # container is started for them. SQL Server images are amd64-only; on Apple
-# silicon Docker runs them under Rosetta. The SingleStore image needs an
-# x86-64 CPU with AVX2, so elsewhere SingleStore is skipped (MIGRATE_TEST_SKIP).
+# silicon Docker runs them under Rosetta.
 set -u
 
 started=()
@@ -48,11 +47,6 @@ start MIGRATE_TEST_SQLSERVER_URL mssql --platform linux/amd64 -e ACCEPT_EULA=Y -
   -p 127.0.0.1::1433 mcr.microsoft.com/mssql/server:2022-latest
 start MIGRATE_TEST_TIDB_URL tidb -p 127.0.0.1::4000 pingcap/tidb:latest
 start MIGRATE_TEST_COCKROACH_URL crdb -p 127.0.0.1::26257 cockroachdb/cockroach:latest start-single-node --insecure
-if [ "$(uname -m)" = x86_64 ] && [ -r /proc/cpuinfo ] && awk '/^flags/ && / avx2( |$)/{f=1} END{exit !f}' /proc/cpuinfo; then
-  start MIGRATE_TEST_SINGLESTORE_URL s2 -e ROOT_PASSWORD=pw -p 127.0.0.1::3306 ghcr.io/singlestore-labs/singlestoredb-dev:latest
-elif [ -z "${MIGRATE_TEST_SINGLESTORE_URL:-}" ]; then
-  export MIGRATE_TEST_SKIP="${MIGRATE_TEST_SKIP:+$MIGRATE_TEST_SKIP,}singlestore=image needs an x86-64 CPU with AVX2"
-fi
 
 if [ -z "${MIGRATE_TEST_POSTGRES_URL:-}" ]; then
   wait_for pg pg_isready -U postgres -h 127.0.0.1
@@ -78,10 +72,6 @@ fi
 if [ -z "${MIGRATE_TEST_COCKROACH_URL:-}" ]; then
   wait_for crdb ./cockroach sql --insecure -e 'SELECT 1'
   export MIGRATE_TEST_COCKROACH_URL="cockroachdb://root@127.0.0.1:$(port crdb 26257)/defaultdb?sslmode=disable"
-fi
-if [ -z "${MIGRATE_TEST_SINGLESTORE_URL:-}" ] && [[ "${MIGRATE_TEST_SKIP:-}" != *singlestore=* ]]; then
-  wait_for s2 singlestore -uroot -ppw -e 'SELECT 1'
-  export MIGRATE_TEST_SINGLESTORE_URL="singlestore://root:pw@127.0.0.1:$(port s2 3306)/"
 fi
 
 export MIGRATE_TEST_REQUIRE_ALL=1

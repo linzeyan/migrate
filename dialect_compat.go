@@ -20,9 +20,6 @@ var (
 	CockroachDB Dialect = cockroach{}
 	// TiDB is the dialect for TiDB. Like MySQL it commits DDL implicitly.
 	TiDB Dialect = tidb{}
-	// SingleStore is the dialect for SingleStore (MemSQL). Like MySQL it
-	// commits DDL implicitly.
-	SingleStore Dialect = singlestore{}
 )
 
 type cockroach struct{ postgres }
@@ -112,7 +109,3 @@ ON CONFLICT (id) DO UPDATE SET owner = excluded.owner, expires = excluded.expire
 type tidb struct{ mysql }
 
 func (tidb) Name() string { return "tidb" }
-
-type singlestore struct{ mysql }
-
-func (singlestore) Name() string { return "singlestore" }

@@ -10,7 +10,7 @@ import (
 
 // Dialect holds the SQL that differs between databases. Use one of the
 // package-level values: Postgres, CockroachDB, MySQL, TiDB,
-// SingleStore, SQLServer, SQLite.
+// SQLServer, SQLite.
 type Dialect interface {
 	// Name is the dialect's short name, e.g. "postgres", "tidb".
 	Name() string
