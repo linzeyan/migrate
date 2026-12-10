@@ -172,7 +172,7 @@ func lintSection(mig *Migration, dir Direction, sec *Section, d Dialect) []Probl
 			add(i, SeverityError, "%s cannot run inside a transaction; mark the section \"-- +migrate NoTransaction\"", what)
 			continue
 		}
-		if d.Family() == "sqlite" && regexp.MustCompile(`^PRAGMA (\w+\.)?FOREIGN_KEYS\b`).MatchString(flat) {
+		if d.Family() == "sqlite" && foreignKeysRe.MatchString(flat) {
 			add(i, SeverityWarning, "PRAGMA foreign_keys does nothing inside a transaction; mark the section \"-- +migrate NoTransaction\"")
 		}
 	}
@@ -333,6 +333,8 @@ var outsideTransaction = map[string][]*regexp.Regexp{
 		regexp.MustCompile(`^VACUUM\b`),
 	},
 }
+
+var foreignKeysRe = regexp.MustCompile(`^PRAGMA (\w+\.)?FOREIGN_KEYS\b`)
 
 var routineRe = regexp.MustCompile(`^(CREATE|ALTER|CREATE OR ALTER) (PROC|PROCEDURE|FUNCTION|TRIGGER)\b`)
 
