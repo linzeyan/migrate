@@ -949,6 +949,18 @@ func (w *writer) upsert(ctx context.Context, tx *sql.Tx, page []any) error {
 		if n < w.limit {
 			stmt = upsertSQL(w.dst.family, w.t, n, w.types)
 		}
+		idx := keyIndexes(w.t)
+		keys := make([][]any, n)
+		for r := range n {
+			keys[r] = rowKey(idx, page, r*per)
+		}
+		var frozen map[string]bool
+		if w.t.targetWhere != "" && len(w.t.targetAdd) > 0 {
+			var err error
+			if frozen, err = w.frozen(ctx, tx, keys); err != nil {
+				return fmt.Errorf("--target-where: %w", err)
+			}
+		}
 		if w.dst.family == "mysql" && w.t.targetWhere != "" {
 			if _, err := tx.ExecContext(ctx, mysqlCondUpdate(w.t, n), args...); err != nil {
 				return err
@@ -958,16 +970,12 @@ func (w *writer) upsert(ctx context.Context, tx *sql.Tx, page []any) error {
 			return err
 		}
 		if len(w.t.targetAdd) > 0 {
-			idx := keyIndexes(w.t)
-			keys := make([][]any, n)
-			for r := range n {
-				keys[r] = rowKey(idx, page, r*per)
-			}
+			written := slices.DeleteFunc(keys, func(k []any) bool { return frozen[keyText(w.t, k)] })
 			sets := make([]string, len(w.t.targetAdd))
 			for i, x := range w.t.targetAdd {
 				sets[i] = quoteIdent(w.dst.family, x.name) + " = (" + x.expr + ")"
 			}
-			if err := w.byKeys(ctx, tx, keys, "UPDATE "+quoteIdent(w.dst.family, w.t.out())+" SET "+strings.Join(sets, ", ")); err != nil {
+			if err := w.byColumns(ctx, tx, idx, written, "UPDATE "+quoteIdent(w.dst.family, w.t.out())+" SET "+strings.Join(sets, ", "), ""); err != nil {
 				return fmt.Errorf("--target-add: %w", err)
 			}
 		}
@@ -1008,7 +1016,7 @@ func (w *writer) clearUnique(ctx context.Context, tx *sql.Tx, rows []any) error 
 				vals = append(vals, v)
 			}
 		}
-		if err := w.byColumns(ctx, tx, idx, vals, "DELETE FROM "+quoteIdent(w.dst.family, w.t.out())); err != nil {
+		if err := w.byColumns(ctx, tx, idx, vals, "DELETE FROM "+quoteIdent(w.dst.family, w.t.out()), w.t.targetWhere); err != nil {
 			return fmt.Errorf("index %s: %w", ix.name, err)
 		}
 	}
@@ -1035,11 +1043,55 @@ func (w *writer) empty(ctx context.Context, tx *sql.Tx) error {
 // byKeys runs stmt, an UPDATE or DELETE, on the rows with these canonical
 // primary keys that match Options.TargetWhere.
 func (w *writer) byKeys(ctx context.Context, tx *sql.Tx, keys [][]any, stmt string) error {
-	return w.byColumns(ctx, tx, keyIndexes(w.t), keys, stmt)
+	return w.byColumns(ctx, tx, keyIndexes(w.t), keys, stmt, w.t.targetWhere)
 }
 
-// byColumns is byKeys for the columns of t.cols at idx.
-func (w *writer) byColumns(ctx context.Context, tx *sql.Tx, idx []int, keys [][]any, stmt string) error {
+// byColumns runs stmt on the rows whose columns of t.cols at idx hold one of
+// keys and that match cond, when set.
+func (w *writer) byColumns(ctx context.Context, tx *sql.Tx, idx []int, keys [][]any, stmt, cond string) error {
+	return w.matchKeys(idx, keys, func(match string, args []any) error {
+		q := stmt + " WHERE (" + match + ")"
+		if cond != "" {
+			q += " AND (" + cond + ")"
+		}
+		_, err := tx.ExecContext(ctx, q, args...)
+		return err
+	})
+}
+
+// frozen returns, by keyText, those of keys whose target row exists and does
+// not match Options.TargetWhere: the rows an upsert leaves as they are.
+func (w *writer) frozen(ctx context.Context, tx *sql.Tx, keys [][]any) (map[string]bool, error) {
+	idx := keyIndexes(w.t)
+	probe := &table{}
+	for _, i := range idx {
+		c := w.specs[i]
+		if c == nil {
+			c = &column{name: w.t.cols[i].out(), kind: w.t.cols[i].kind}
+		}
+		probe.cols = append(probe.cols, c)
+	}
+	out := map[string]bool{}
+	err := w.matchKeys(idx, keys, func(match string, args []any) error {
+		q := "SELECT " + selectList(w.dst.family, probe) + " FROM " + quoteIdent(w.dst.family, w.t.out()) +
+			" WHERE (" + match + ") AND CASE WHEN (" + w.t.targetWhere + ") THEN 0 ELSE 1 END = 1"
+		rows, err := tx.QueryContext(ctx, q, args...)
+		if err != nil {
+			return err
+		}
+		vals, _, err := readPage(rows, probe, nil)
+		for at := 0; at < len(vals); at += len(idx) {
+			out[keyText(w.t, vals[at:at+len(idx)])] = true
+		}
+		return err
+	})
+	return out, err
+}
+
+// matchKeys calls fn with a condition that matches the rows whose columns of
+// t.cols at idx hold one of keys, and its arguments, for a chunk of keys at a
+// time.
+func (w *writer) matchKeys(idx []int, keys [][]any, fn func(match string, args []any) error) error {
 	per := min(500, maxParams(w.dst.family)/len(idx))
 	for len(keys) > 0 {
 		chunk := keys[:min(per, len(keys))]
@@ -1062,11 +1114,7 @@ func (w *writer) byColumns(ctx context.Context, tx *sql.Tx, idx []int, keys [][]
 		if w.dst.family != "sqlserver" {
 			casts = nil
 		}
-		q := stmt + " WHERE (" + keyMatch(w.dst.family, names, len(chunk), casts) + ")"
-		if w.t.targetWhere != "" {
-			q += " AND (" + w.t.targetWhere + ")"
-		}
-		if _, err := tx.ExecContext(ctx, q, args...); err != nil {
+		if err := fn(keyMatch(w.dst.family, names, len(chunk), casts), args); err != nil {
 			return err
 		}
 	}

@@ -413,8 +413,8 @@ migrate sync … --target-where "orders=locked = 0" \
 - `--target-add T.C[:TYPE]=EXPR` sets column `C` to `EXPR` each time a row is
   written. `EXPR` sees the row as just written, so it can use the copied
   columns. `TYPE` is needed only when sync creates the table. With
-  `--target-where`, a new row that does not match `COND` is written without
-  it.
+  `--target-where`, it is set on every row the sync wrote, new or
+  overwritten, even when the row no longer matches `COND` afterwards.
 - `--on-delete T=keep` keeps the rows deleted on the source;
   `--on-delete "T=deleted_at = now()"` marks them instead. A `TRUNCATE` on
   the source does the same to every row. Only `keep` works on

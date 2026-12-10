@@ -143,14 +143,14 @@ func TestSyncAppliesTargetRules(t *testing.T) {
 			locked int DEFAULT 0, flag int, deleted int)`)
 		opts := Options{
 			Source: src.DB, SourceDialect: src.Dialect, SourceURL: src.URL, Target: dst.DB, TargetDialect: dst.Dialect, Once: true,
-			TargetWhere: map[string]string{"orders": "locked = 0"},
+			TargetWhere: map[string]string{"orders": "status <> 'locked'"},
 			TargetAdd:   map[string]Computed{"orders.flag": {Expr: "CASE WHEN status = 'locked' THEN 1 ELSE 0 END"}},
 			OnDelete:    map[string]string{"orders": "deleted = 1"},
 		}
 		if err := Sync(context.Background(), opts); err != nil {
 			t.Fatal(err)
 		}
-		exec(t, dst, `UPDATE orders SET locked = 1 WHERE id = 3`)
+		exec(t, dst, `UPDATE orders SET status = 'locked' WHERE id = 3`)
 		exec(t, src, `UPDATE orders SET status = 'locked' WHERE id = 1`, `DELETE FROM orders WHERE id = 2`,
 			`UPDATE orders SET qty = 99 WHERE id = 3`, `INSERT INTO orders VALUES (4, 'locked', 1, 7, 'd')`)
 		if err := Sync(context.Background(), opts); err != nil {
@@ -162,7 +162,7 @@ func TestSyncAppliesTargetRules(t *testing.T) {
 			got = append(got, fmt.Sprintf("%v:%v:%v:%v:%v", r["id"], r["status"], r["qty"], r["flag"], r["deleted"]))
 		}
 		slices.Sort(got)
-		want := []string{"1:locked:2:1:<nil>", "2:draft:1:0:1", "3:open:3:0:<nil>", "4:locked:1:1:<nil>"}
+		want := []string{"1:locked:2:1:<nil>", "2:draft:1:0:1", "3:locked:3:0:<nil>", "4:locked:1:1:<nil>"}
 		if !slices.Equal(got, want) {
 			t.Fatalf("target rows %v, want %v", got, want)
 		}
