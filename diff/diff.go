@@ -9,8 +9,9 @@
 // drops its own scratch schemas there and leaves the rest alone. SQLite needs
 // no dev database: temporary files are used.
 //
-// PostgreSQL, CockroachDB, MySQL, MariaDB, TiDB and SQLite are supported.
-// SQL Server is not.
+// PostgreSQL, CockroachDB, MySQL, MariaDB, TiDB, SQL Server and SQLite are
+// supported. On SQL Server the dev database login must be allowed to create
+// databases.
 //
 //	plan, err := diff.Generate(ctx, diff.Options{
 //		Dialect:    migrate.Postgres,
@@ -36,8 +37,8 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// ErrUnsupported is returned for dialects diff cannot handle: SQL Server.
-var ErrUnsupported = errors.New("schema diff does not support SQL Server")
+// ErrUnsupported is returned for a missing or unknown Options.Dialect.
+var ErrUnsupported = errors.New("schema diff does not support this dialect")
 
 // Options configures Generate.
 type Options struct {
@@ -73,14 +74,17 @@ type Plan struct {
 	// NoTransaction is set when the statements cannot run inside a
 	// transaction: SQLite table rebuilds turn foreign keys off around them.
 	NoTransaction bool
-	// Warnings name objects diff cannot compare (views, functions,
-	// procedures, triggers, events) that exist on only one side. Their
+	// Warnings name objects diff cannot compare (PostgreSQL domains,
+	// composite and range types and standalone sequences, MySQL events, SQL
+	// Server sequences and synonyms) that exist on only one side. Their
 	// changes are not in Up or Down; write them by hand. Objects present on
-	// both sides are not compared at all, so a changed view body goes unseen.
+	// both sides are not compared at all.
 	Warnings []string
+
+	batches bool
 }
 
-// Empty reports whether the tables already match. Check Warnings too.
+// Empty reports whether the schemas already match. Check Warnings too.
 func (p *Plan) Empty() bool { return len(p.Up) == 0 }
 
 // Generate compares the schema the migrations produce with target.
@@ -113,7 +117,7 @@ func Generate(ctx context.Context, opts Options, target Target) (*Plan, error) {
 		return &Plan{Warnings: warnings}, nil
 	}
 	down, downTx := e.plan(desired.schema, current.schema)
-	return &Plan{Up: up, Down: down, NoTransaction: !upTx || !downTx, Warnings: warnings}, nil
+	return &Plan{Up: up, Down: down, NoTransaction: !upTx || !downTx, Warnings: warnings, batches: e.family == "sqlserver"}, nil
 }
 
 type snapshot struct {
@@ -140,39 +144,24 @@ func (e *engine) others(ctx context.Context, conn *sql.Conn, name string) ([]str
 	var q string
 	switch e.family {
 	case "postgres":
-		q = `SELECT CASE c.relkind WHEN 'm' THEN 'materialized view ' ELSE 'view ' END || c.relname
-FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-WHERE n.nspname = $1 AND c.relkind IN ('v', 'm')
+		q = `SELECT CASE t.typtype WHEN 'd' THEN 'domain ' WHEN 'r' THEN 'range type ' ELSE 'composite type ' END || t.typname
+FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace LEFT JOIN pg_class c ON c.oid = t.typrelid
+WHERE n.nspname = $1 AND (t.typtype IN ('d', 'r') OR (t.typtype = 'c' AND c.relkind = 'c'))
 UNION ALL
-SELECT CASE p.prokind WHEN 'p' THEN 'procedure ' ELSE 'function ' END || p.proname
-FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-LEFT JOIN pg_depend d ON d.objid = p.oid AND d.deptype = 'e'
-WHERE n.nspname = $1 AND d.objid IS NULL
-UNION ALL
-SELECT 'trigger ' || t.tgname || ' on ' || c.relname
-FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace
-WHERE n.nspname = $1 AND NOT t.tgisinternal`
+SELECT 'sequence ' || c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = $1 AND c.relkind = 'S'
+AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype IN ('a', 'i'))`
 	case "mysql":
-		q = `SELECT CONCAT('view ', table_name) FROM information_schema.views WHERE table_schema = ?
-UNION ALL
-SELECT CONCAT(LOWER(routine_type), ' ', routine_name) FROM information_schema.routines WHERE routine_schema = ?
-UNION ALL
-SELECT CONCAT('trigger ', trigger_name) FROM information_schema.triggers WHERE trigger_schema = ?
-UNION ALL
-SELECT CONCAT('event ', event_name) FROM information_schema.events WHERE event_schema = ?`
+		q = `SELECT CONCAT('event ', event_name) FROM information_schema.events WHERE event_schema = ?`
+	case "sqlserver":
+		q = `SELECT CASE o.type WHEN 'SO' THEN 'sequence ' ELSE 'synonym ' END + o.name
+FROM sys.objects o WHERE o.schema_id = SCHEMA_ID(@p1) AND o.type IN ('SO', 'SN')`
 	default:
-		q = `SELECT type || ' ' || name FROM sqlite_master WHERE type IN ('view', 'trigger') AND name NOT LIKE 'sqlite_%'`
+		return nil, nil
 	}
-	args := []any{}
-	switch e.family {
-	case "postgres":
-		args = []any{name}
-	case "mysql":
-		args = []any{name, name, name, name}
-	}
-	rows, err := conn.QueryContext(ctx, q, args...)
+	rows, err := conn.QueryContext(ctx, q, name)
 	if err != nil {
-		return nil, fmt.Errorf("list views, functions and triggers: %w", err)
+		return nil, fmt.Errorf("list objects diff does not compare: %w", err)
 	}
 	defer rows.Close()
 	var out []string
@@ -197,7 +186,9 @@ func (p *Plan) File() string {
 		}
 		for _, s := range stmts {
 			s = strings.TrimRight(strings.TrimSpace(s), ";") + ";"
-			if strings.Contains(s, ";\n") {
+			if p.batches {
+				b.WriteString(s + "\nGO\n")
+			} else if strings.Contains(s[:len(s)-1], ";") {
 				b.WriteString("-- +migrate StatementBegin\n" + s + "\n-- +migrate StatementEnd\n")
 			} else {
 				b.WriteString(s + "\n")
@@ -236,6 +227,8 @@ func (t dbTarget) inspect(ctx context.Context, e *engine) (*snapshot, error) {
 		err = conn.QueryRowContext(ctx, `SELECT current_schema()`).Scan(&name)
 	case "mysql":
 		err = conn.QueryRowContext(ctx, `SELECT DATABASE()`).Scan(&name)
+	case "sqlserver":
+		err = conn.QueryRowContext(ctx, `SELECT SCHEMA_NAME()`).Scan(&name)
 	default:
 		name = "main"
 	}
@@ -281,7 +274,7 @@ func newEngine(opts Options) (*engine, error) {
 	}
 	e := &engine{dialect: opts.Dialect, family: opts.Dialect.Family(), dev: opts.Dev, table: table}
 	switch opts.Dialect.Family() {
-	case "postgres", "mysql":
+	case "postgres", "mysql", "sqlserver":
 		if opts.Dev == nil {
 			return nil, errors.New("a dev database is required")
 		}
@@ -311,6 +304,8 @@ func (e *engine) inspectSchema(ctx context.Context, conn *sql.Conn, name string)
 		s, err = inspectPostgres(ctx, conn, name)
 	case "mysql":
 		s, err = inspectMySQL(ctx, conn, name, e.dialect == migrate.TiDB)
+	case "sqlserver":
+		s, err = inspectSQLServer(ctx, conn, name)
 	default:
 		s, err = inspectSQLite(ctx, conn)
 	}
@@ -320,6 +315,9 @@ func (e *engine) inspectSchema(ctx context.Context, conn *sql.Conn, name string)
 	delete(s.tables, e.table)
 	if e.dialect == migrate.CockroachDB {
 		delete(s.tables, e.table+"_lock")
+	}
+	if s.objects, err = e.inspectObjects(ctx, conn, name); err != nil {
+		return nil, err
 	}
 	others, err := e.others(ctx, conn, name)
 	if err != nil {
@@ -342,8 +340,11 @@ func (e *engine) scratch(ctx context.Context, fill func(context.Context, *sql.Co
 	name := "migrate_dev_" + hex.EncodeToString(b)
 
 	create, use, drop := `CREATE SCHEMA `+name, `SET search_path TO `+name, `DROP SCHEMA IF EXISTS `+name+` CASCADE`
-	if e.family == "mysql" {
+	switch e.family {
+	case "mysql":
 		create, use, drop = `CREATE DATABASE `+name, `USE `+name, `DROP DATABASE IF EXISTS `+name
+	case "sqlserver":
+		create, use, drop = `CREATE DATABASE `+name, `USE `+name, `USE master; DROP DATABASE IF EXISTS `+name
 	}
 	if _, err := conn.ExecContext(ctx, create); err != nil {
 		return nil, fmt.Errorf("create scratch schema in the dev database: %w", err)
@@ -357,6 +358,11 @@ func (e *engine) scratch(ctx context.Context, fill func(context.Context, *sql.Co
 	}
 	if err := fill(ctx, conn); err != nil {
 		return nil, err
+	}
+	if e.family == "sqlserver" {
+		if err := conn.QueryRowContext(ctx, `SELECT SCHEMA_NAME()`).Scan(&name); err != nil {
+			return nil, err
+		}
 	}
 	return e.inspectSchema(ctx, conn, name)
 }
@@ -381,11 +387,18 @@ func (e *engine) scratchSQLite(ctx context.Context, fill func(context.Context, *
 }
 
 func (e *engine) plan(from, to *schemaModel) ([]string, bool) {
+	var stmts []string
+	var transactional bool
 	switch e.family {
 	case "postgres":
-		return planTables(pgDDL{crdb: e.dialect == migrate.CockroachDB}, from, to), true
+		stmts, transactional = planTables(pgDDL{crdb: e.dialect == migrate.CockroachDB}, from, to)
 	case "mysql":
-		return planTables(myDDL{}, from, to), true
+		stmts, transactional = planTables(myDDL{tidb: e.dialect == migrate.TiDB}, from, to)
+	case "sqlserver":
+		stmts, transactional = planTables(msDDL{from: from}, from, to)
+	default:
+		stmts, transactional = planSQLite(from, to)
 	}
-	return planSQLite(from, to)
+	drops, creates := planObjects(from.objects, to.objects, changedTables(from, to, e.family == "sqlite"))
+	return slices.Concat(drops, stmts, creates), transactional
 }

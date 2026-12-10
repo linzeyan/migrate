@@ -11,16 +11,8 @@ import (
 	"github.com/linzeyan/migrate/internal/testdb"
 )
 
-func supported(t *testing.T, tg testdb.Target) {
-	t.Helper()
-	if tg.Dialect == migrate.SQLServer {
-		t.Skip("diff does not support " + tg.Name)
-	}
-}
-
 func TestDevDatabaseContentIsLeftAloneAndIgnored(t *testing.T) {
 	testdb.Each(t, func(t *testing.T, tg testdb.Target) {
-		supported(t, tg)
 		if tg.Dialect == migrate.SQLite {
 			t.Skip("SQLite uses temporary files, not the dev database")
 		}
@@ -45,7 +37,6 @@ func TestDevDatabaseContentIsLeftAloneAndIgnored(t *testing.T) {
 
 func TestReplayAndTargetErrorsNameTheirSource(t *testing.T) {
 	testdb.Each(t, func(t *testing.T, tg testdb.Target) {
-		supported(t, tg)
 		ctx := context.Background()
 		broken := fstest.MapFS{"7_broken.sql": {Data: []byte("-- +migrate Up\nCREATE TABLE (oops;\n")}}
 		_, err := diff.Generate(ctx, diff.Options{Dialect: tg.Dialect, Dev: tg.DB, Migrations: migrations(t, tg, broken).Migrations()}, diff.FromSQL(desired))
@@ -62,7 +53,6 @@ func TestReplayAndTargetErrorsNameTheirSource(t *testing.T) {
 
 func TestRicherSchemaChangesRoundTrip(t *testing.T) {
 	testdb.Each(t, func(t *testing.T, tg testdb.Target) {
-		supported(t, tg)
 		ctx := context.Background()
 		fsys := fstest.MapFS{"1_init.sql": {Data: []byte(`-- +migrate Up
 CREATE TABLE authors (id INT PRIMARY KEY, name VARCHAR(50) NOT NULL);
@@ -121,18 +111,32 @@ CREATE UNIQUE INDEX books_author_title ON books (author_id, title);
 	})
 }
 
-func TestViewsInTheSchemaFile(t *testing.T) {
+func TestObjectsDiffCannotWriteAreCalledOut(t *testing.T) {
+	objects := map[string][2]string{
+		"postgres":    {"CREATE SEQUENCE invoice_no", "sequence invoice_no"},
+		"cockroachdb": {"CREATE SEQUENCE invoice_no", "sequence invoice_no"},
+		"mysql":       {"CREATE EVENT cleanup ON SCHEDULE EVERY 1 DAY DO DELETE FROM users", "event cleanup"},
+		"mariadb":     {"CREATE EVENT cleanup ON SCHEDULE EVERY 1 DAY DO DELETE FROM users", "event cleanup"},
+		"sqlserver":   {"CREATE SEQUENCE invoice_no", "sequence invoice_no"},
+	}
 	testdb.Each(t, func(t *testing.T, tg testdb.Target) {
-		supported(t, tg)
+		obj, ok := objects[tg.Name]
+		if !ok {
+			t.Skip(tg.Name + " has no object diff leaves out")
+		}
 		fsys := fstest.MapFS{"1_users.sql": {Data: []byte(base)}}
+		batch := "\n"
+		if tg.Dialect == migrate.SQLServer {
+			batch = "\nGO\n"
+		}
 		plan, err := diff.Generate(context.Background(),
 			diff.Options{Dialect: tg.Dialect, Dev: tg.DB, Migrations: migrations(t, tg, fsys).Migrations()},
-			diff.FromSQL("CREATE TABLE users (id INT PRIMARY KEY);\nCREATE VIEW user_ids AS SELECT id FROM users;\n"))
+			diff.FromSQL("CREATE TABLE users (id INT PRIMARY KEY);"+batch+obj[0]+";\n"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(plan.Warnings) != 1 || !strings.Contains(plan.Warnings[0], "view user_ids") {
-			t.Fatalf("a view diff cannot generate must be called out, not silently ignored: %q", plan.Warnings)
+		if len(plan.Warnings) != 1 || !strings.Contains(plan.Warnings[0], obj[1]) {
+			t.Fatalf("an object diff cannot write must be called out, not silently ignored: %q", plan.Warnings)
 		}
 	})
 }

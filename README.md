@@ -8,11 +8,11 @@ a schema diff — and has no "dirty" state to clean up by hand.
 | | PostgreSQL | CockroachDB | MySQL / MariaDB | TiDB | SQL Server | SQLite |
 |---|---|---|---|---|---|---|
 | SQL and Go migrations | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Failed migration fully rolled back | ✓ | DML only ¹ ³ | DML only ¹ | DML only ¹ | ✓ | ✓ |
-| `migrate diff` | ✓ | ✓ | ✓ | ✓ | — ² | ✓ |
+| Failed migration fully rolled back | ✓ | DML only ¹ ² | DML only ¹ | DML only ¹ | ✓ | ✓ |
+| `migrate diff` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 
 ¹ These engines commit DDL implicitly; the error says which statements may
-already be applied. ² `migrate diff` does not support SQL Server yet. ³ CockroachDB commits the transaction before DDL by
+already be applied. ² CockroachDB commits the transaction before DDL by
 default; add `autocommit_before_ddl=false` to the URL to roll DDL back as
 well.
 
@@ -239,14 +239,24 @@ and drops; a throwaway container is ideal. SQLite needs none. Review the file
 before you commit it: a diff knows structure, not intent — a renamed column
 shows up as drop and add.
 
-Only tables, columns, indexes, keys and checks are compared. On SQLite any
-table change other than an index is a rebuild (create a copy from the desired
-`CREATE TABLE`, copy the rows, swap), run with foreign keys off and outside a
-transaction; column collations and conflict clauses are carried over but not
-compared. Views,
-functions, procedures, triggers and events that exist on one side only are
-printed as warnings for you to write by hand; when they exist on both sides
-their definitions are not compared.
+Tables, columns, collations, indexes, keys, checks, views, functions,
+procedures and triggers are compared, and enum types on PostgreSQL and
+CockroachDB. Views and triggers that use a table being changed are dropped
+before the change and created again after it. On SQLite any table change
+other than an index is a rebuild (create a copy from the desired `CREATE
+TABLE`, copy the rows, swap), run with foreign keys off and outside a
+transaction; TiDB cannot drop a clustered primary key, so a new primary key
+there is a rebuild too. Adding an enum value on PostgreSQL also runs outside
+a transaction, because the new value cannot be used before it is committed.
+
+On SQL Server the `--dev-url` login must be allowed to create databases, and
+the file has a `GO` after each statement. Constraints SQL Server named for
+you (`PK__users__3213E83F…`) are named differently in every database, so the
+file looks them up by what they cover instead of naming them.
+
+PostgreSQL domains, composite and range types and standalone sequences, MySQL
+events, and SQL Server sequences and synonyms are not compared; one that
+exists on one side only is printed as a warning for you to write by hand.
 
 ## Sync tables to another database
 

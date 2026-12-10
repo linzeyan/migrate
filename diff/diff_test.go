@@ -2,7 +2,6 @@ package diff_test
 
 import (
 	"context"
-	"errors"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -41,12 +40,6 @@ func TestGeneratedMigrationReachesTheDesiredSchemaAndBack(t *testing.T) {
 		}
 
 		plan, err := diff.Generate(ctx, opts(), diff.FromSQL(desired))
-		if tg.Dialect == migrate.SQLServer {
-			if !errors.Is(err, diff.ErrUnsupported) {
-				t.Fatalf("SQL Server must be refused clearly, got %v", err)
-			}
-			return
-		}
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -86,9 +79,6 @@ func TestGeneratedMigrationReachesTheDesiredSchemaAndBack(t *testing.T) {
 
 func TestFromDBPicksUpHandMadeChanges(t *testing.T) {
 	testdb.Each(t, func(t *testing.T, tg testdb.Target) {
-		if tg.Dialect == migrate.SQLServer {
-			t.Skip("diff does not support " + tg.Name)
-		}
 		ctx := context.Background()
 		fsys := fstest.MapFS{"1_users.sql": {Data: []byte(base)}}
 		m := migrations(t, tg, fsys)

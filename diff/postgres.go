@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -21,20 +22,40 @@ func pgQuoteAll(names []string) string {
 }
 
 func inspectPostgres(ctx context.Context, conn *sql.Conn, schema string) (*schemaModel, error) {
-	s := &schemaModel{tables: map[string]*table{}}
-	err := scanRows(ctx, conn, `SELECT c.relname, a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull,
-COALESCE(pg_get_expr(d.adbin, d.adrelid), ''), a.attidentity::text, a.attgenerated::text
+	s := &schemaModel{tables: map[string]*table{}, enums: map[string][]string{}}
+	err := scanRows(ctx, conn, `SELECT quote_ident(t.typname), e.enumlabel
+FROM pg_type t JOIN pg_enum e ON e.enumtypid = t.oid JOIN pg_namespace n ON n.oid = t.typnamespace
+WHERE n.nspname = $1 ORDER BY t.typname, e.enumsortorder`, []any{schema}, func(r *sql.Rows) error {
+		var name, label string
+		if err := r.Scan(&name, &label); err != nil {
+			return err
+		}
+		s.enums[name] = append(s.enums[name], label)
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("inspect enum types: %w", err)
+	}
+	err = scanRows(ctx, conn, `SELECT c.relname, a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull,
+COALESCE(pg_get_expr(d.adbin, d.adrelid), ''), a.attidentity::text, a.attgenerated::text,
+COALESCE((SELECT quote_ident(co.collname) FROM pg_collation co JOIN pg_type ty ON ty.oid = a.atttypid
+  WHERE co.oid = a.attcollation AND a.attcollation <> ty.typcollation), '')
 FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace
 LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
 WHERE n.nspname = $1 AND c.relkind = 'r' AND a.attnum > 0 AND NOT a.attisdropped
 ORDER BY c.relname, a.attnum`, []any{schema}, func(r *sql.Rows) error {
-		var tbl, identity, generated string
+		var tbl, identity, generated, coll string
 		var notNull bool
 		c := &column{}
-		if err := r.Scan(&tbl, &c.name, &c.typ, &notNull, &c.def, &identity, &generated); err != nil {
+		if err := r.Scan(&tbl, &c.name, &c.typ, &notNull, &c.def, &identity, &generated, &coll); err != nil {
 			return err
 		}
+		if coll != "" {
+			c.typ += " COLLATE " + coll
+		}
 		c.null = !notNull
+		c.def = strings.ReplaceAll(c.def, "::"+pgQuote(schema)+".", "::")
+		c.def = strings.ReplaceAll(c.def, "::"+schema+".", "::")
 		switch {
 		case generated == "s":
 			c.extra, c.def = "GENERATED ALWAYS AS ("+c.def+") STORED", ""
@@ -258,4 +279,113 @@ func scanRows(ctx context.Context, conn *sql.Conn, q string, args []any, each fu
 		}
 	}
 	return rows.Err()
+}
+
+func pgString(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
+
+func (d pgDDL) types(from, to *schemaModel) (before, after []string, transactional bool) {
+	transactional = true
+	for _, name := range sortedKeys(to.enums) {
+		labels, old := to.enums[name], from.enums[name]
+		if _, ok := from.enums[name]; !ok {
+			quoted := make([]string, len(labels))
+			for i, l := range labels {
+				quoted[i] = pgString(l)
+			}
+			before = append(before, "CREATE TYPE "+name+" AS ENUM ("+strings.Join(quoted, ", ")+")")
+			continue
+		}
+		if slices.Equal(old, labels) {
+			continue
+		}
+		if d.crdb {
+			for _, l := range old {
+				if !slices.Contains(labels, l) {
+					after = append(after, "ALTER TYPE "+name+" DROP VALUE "+pgString(l))
+				}
+			}
+			kept := slices.DeleteFunc(slices.Clone(old), func(l string) bool { return !slices.Contains(labels, l) })
+			adds := addEnumValues(name, kept, labels)
+			before = append(before, adds...)
+			transactional = transactional && len(adds) == 0
+			continue
+		}
+		if adds := addEnumValues(name, old, labels); adds != nil {
+			before = append(before, adds...)
+			transactional = false
+			continue
+		}
+		before = append(before, d.recreateEnum(name, from, to)...)
+	}
+	for _, name := range sortedKeys(from.enums) {
+		if _, ok := to.enums[name]; !ok {
+			after = append(after, "DROP TYPE "+name)
+		}
+	}
+	return before, after, transactional
+}
+
+func addEnumValues(name string, old, labels []string) []string {
+	i := 0
+	for _, l := range labels {
+		if i < len(old) && old[i] == l {
+			i++
+		}
+	}
+	if i < len(old) {
+		return nil
+	}
+	var out []string
+	for i, l := range labels {
+		if slices.Contains(old, l) {
+			continue
+		}
+		stmt := "ALTER TYPE " + name + " ADD VALUE " + pgString(l)
+		switch {
+		case i > 0:
+			stmt += " AFTER " + pgString(labels[i-1])
+		case len(old) > 0:
+			stmt += " BEFORE " + pgString(old[0])
+		}
+		out = append(out, stmt)
+	}
+	if out == nil {
+		return []string{}
+	}
+	return out
+}
+
+func (d pgDDL) recreateEnum(name string, from, to *schemaModel) []string {
+	labels := to.enums[name]
+	quoted := make([]string, len(labels))
+	for i, l := range labels {
+		quoted[i] = pgString(l)
+	}
+	retired := pgQuote(strings.Trim(name, `"`) + "_retired")
+	out := []string{
+		"ALTER TYPE " + name + " RENAME TO " + retired,
+		"CREATE TYPE " + name + " AS ENUM (" + strings.Join(quoted, ", ") + ")",
+	}
+	for _, tn := range sortedKeys(from.tables) {
+		if to.tables[tn] == nil {
+			continue
+		}
+		for _, c := range from.tables[tn].columns {
+			cast := "::text::" + name
+			if c.typ == name+"[]" {
+				cast = "::text[]::" + name + "[]"
+			} else if c.typ != name {
+				continue
+			}
+			alter := "ALTER TABLE " + pgQuote(tn) + " ALTER COLUMN " + pgQuote(c.name) + " "
+			if c.def != "" {
+				out = append(out, alter+"DROP DEFAULT")
+			}
+			out = append(out, alter+"TYPE "+c.typ+" USING "+pgQuote(c.name)+cast)
+			if o := to.tables[tn].column(c.name); c.def != "" && o != nil && o.def == c.def {
+				out = append(out, alter+"SET DEFAULT "+c.def)
+			}
+		}
+	}
+	return append(out, "DROP TYPE "+retired)
 }

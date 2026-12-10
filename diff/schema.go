@@ -7,13 +7,16 @@ import (
 )
 
 type schemaModel struct {
-	tables map[string]*table
+	tables  map[string]*table
+	enums   map[string][]string
+	objects []*object
 }
 
 type table struct {
 	name    string
 	columns []*column
 	pkName  string
+	pkType  string
 	pk      []string
 	indexes map[string]*index
 	checks  map[string]string
@@ -24,6 +27,7 @@ type table struct {
 
 type column struct {
 	name, typ, def, extra string
+	defName               string
 	null                  bool
 }
 
@@ -79,8 +83,17 @@ type ddl interface {
 	dropCheck(t, name string) string
 }
 
-func planTables(d ddl, from, to *schemaModel) []string {
+type typeDDL interface {
+	types(from, to *schemaModel) (before, after []string, transactional bool)
+}
+
+func planTables(d ddl, from, to *schemaModel) ([]string, bool) {
 	var dropFKs, drops, dropTables, creates, alters, adds, addFKs []string
+	var typesBefore, typesAfter []string
+	transactional := true
+	if td, ok := d.(typeDDL); ok {
+		typesBefore, typesAfter, transactional = td.types(from, to)
+	}
 	for _, name := range sortedKeys(from.tables) {
 		ft, tt := from.tables[name], to.tables[name]
 		for _, fk := range sortedKeys(ft.fks) {
@@ -115,7 +128,7 @@ func planTables(d ddl, from, to *schemaModel) []string {
 			}
 			continue
 		}
-		pkChanged := ft.pkName != tt.pkName || !slices.Equal(ft.pk, tt.pk)
+		pkChanged := ft.pkName != tt.pkName || ft.pkType != tt.pkType || !slices.Equal(ft.pk, tt.pk)
 		var dropPK, addPK []string
 		if pkChanged {
 			dropPK, addPK = d.primaryKey(name, ft, tt)
@@ -153,5 +166,5 @@ func planTables(d ddl, from, to *schemaModel) []string {
 			}
 		}
 	}
-	return slices.Concat(dropFKs, drops, dropTables, creates, alters, adds, addFKs)
+	return slices.Concat(dropFKs, drops, dropTables, typesBefore, creates, alters, typesAfter, adds, addFKs), transactional
 }

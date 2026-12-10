@@ -8,7 +8,7 @@ import (
 	"strings"
 )
 
-type myDDL struct{}
+type myDDL struct{ tidb bool }
 
 func myQuote(s string) string { return "`" + strings.ReplaceAll(s, "`", "``") + "`" }
 
@@ -46,6 +46,7 @@ WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE'`, []any{schema}, func(r *sq
 	if err != nil {
 		return nil, fmt.Errorf("inspect tables: %w", err)
 	}
+	ambiguous := map[string][]ambiguousDefault{}
 	err = scanRows(ctx, conn, `SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, EXTRA,
 COALESCE(COLLATION_NAME, ''), COALESCE(GENERATION_EXPRESSION, '')
 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME, ORDINAL_POSITION`, []any{schema}, func(r *sql.Rows) error {
@@ -71,7 +72,10 @@ FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME, ORDI
 			}
 			c.typ += " GENERATED ALWAYS AS (" + gen + ") " + kind
 		} else if def.Valid {
-			c.def = myDefault(def.String, c.typ, lower, maria, tidb)
+			c.def = myDefault(def.String, c.typ, lower, maria)
+			if tidb && callDefault.MatchString(def.String) {
+				ambiguous[tbl] = append(ambiguous[tbl], ambiguousDefault{c, def.String})
+			}
 		}
 		var ext []string
 		if strings.Contains(lower, "auto_increment") {
@@ -86,6 +90,11 @@ FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME, ORDI
 	})
 	if err != nil {
 		return nil, fmt.Errorf("inspect columns: %w", err)
+	}
+	for _, tbl := range sortedKeys(ambiguous) {
+		if err := tidbExpressionDefaults(ctx, conn, tbl, ambiguous[tbl]); err != nil {
+			return nil, fmt.Errorf("inspect defaults of %s: %w", tbl, err)
+		}
 	}
 	expr := "NULL"
 	if !maria {
@@ -170,17 +179,29 @@ ORDER BY k.TABLE_NAME, k.CONSTRAINT_NAME, k.ORDINAL_POSITION`, []any{schema}, fu
 	if tidb {
 		return s, nil
 	}
-	err = scanRows(ctx, conn, `SELECT t.TABLE_NAME, c.CONSTRAINT_NAME, c.CHECK_CLAUSE
+	level, sameTable := "'Table'", ""
+	if maria {
+		level, sameTable = "c.LEVEL", "AND t.TABLE_NAME = c.TABLE_NAME"
+	}
+	err = scanRows(ctx, conn, `SELECT t.TABLE_NAME, c.CONSTRAINT_NAME, c.CHECK_CLAUSE, `+level+`
 FROM information_schema.CHECK_CONSTRAINTS c JOIN information_schema.TABLE_CONSTRAINTS t
 ON t.CONSTRAINT_SCHEMA = c.CONSTRAINT_SCHEMA AND t.CONSTRAINT_NAME = c.CONSTRAINT_NAME AND t.CONSTRAINT_TYPE = 'CHECK'
+`+sameTable+`
 WHERE c.CONSTRAINT_SCHEMA = ?`, []any{schema}, func(r *sql.Rows) error {
-		var tbl, name, clause string
-		if err := r.Scan(&tbl, &name, &clause); err != nil {
+		var tbl, name, clause, lvl string
+		if err := r.Scan(&tbl, &name, &clause, &lvl); err != nil {
 			return err
 		}
-		if t := s.tables[tbl]; t != nil {
-			t.checks[name] = "CHECK (" + clause + ")"
+		t := s.tables[tbl]
+		if t == nil {
+			return nil
 		}
+		check := "CHECK (" + clause + ")"
+		if c := t.column(name); lvl == "Column" && c != nil {
+			c.extra = strings.TrimSpace(c.extra + " " + check)
+			return nil
+		}
+		t.checks[name] = check
 		return nil
 	})
 	if err != nil {
@@ -189,7 +210,7 @@ WHERE c.CONSTRAINT_SCHEMA = ?`, []any{schema}, func(r *sql.Rows) error {
 	return s, nil
 }
 
-func myDefault(def, typ, extra string, maria, tidb bool) string {
+func myDefault(def, typ, extra string, maria bool) string {
 	switch {
 	case maria:
 		if def == "NULL" {
@@ -198,7 +219,7 @@ func myDefault(def, typ, extra string, maria, tidb bool) string {
 		return def
 	case niladicDefault.MatchString(def):
 		return def
-	case strings.Contains(extra, "default_generated"), tidb && callDefault.MatchString(def):
+	case strings.Contains(extra, "default_generated"):
 		return "(" + def + ")"
 	case strings.HasPrefix(strings.ToLower(typ), "bit") && strings.HasPrefix(def, "b'"):
 		return def
@@ -250,7 +271,10 @@ func (d myDDL) alterColumn(t string, _, to *column) []string {
 	return []string{"ALTER TABLE " + myQuote(t) + " MODIFY COLUMN " + d.columnDef(to)}
 }
 
-func (myDDL) primaryKey(t string, from, to *table) (drop, add []string) {
+func (d myDDL) primaryKey(t string, from, to *table) (drop, add []string) {
+	if d.tidb && len(from.pk) > 0 {
+		return nil, d.rebuild(t, from, to)
+	}
 	if len(from.pk) > 0 {
 		drop = []string{"ALTER TABLE " + myQuote(t) + " DROP PRIMARY KEY"}
 	}
@@ -285,4 +309,53 @@ func (myDDL) dropForeignKey(t, name string) string {
 
 func (myDDL) dropCheck(t, name string) string {
 	return "ALTER TABLE " + myQuote(t) + " DROP CONSTRAINT " + myQuote(name)
+}
+
+func (d myDDL) rebuild(t string, from, to *table) []string {
+	tmp := *to
+	tmp.name, tmp.checks = t+"_rebuild", nil
+	out := []string{d.createTable(&tmp)}
+	for _, n := range sortedKeys(to.indexes) {
+		if ix, ok := from.indexes[n]; ok && ix.same(to.indexes[n]) {
+			out = append(out, d.createIndex(tmp.name, ix))
+		}
+	}
+	var cols []string
+	for _, c := range to.columns {
+		if !strings.Contains(c.typ, " GENERATED ALWAYS AS ") {
+			cols = append(cols, myQuote(c.name))
+		}
+	}
+	list := strings.Join(cols, ", ")
+	out = append(out,
+		"INSERT INTO "+myQuote(tmp.name)+" ("+list+") SELECT "+list+" FROM "+myQuote(t),
+		d.dropTable(t),
+		"RENAME TABLE "+myQuote(tmp.name)+" TO "+myQuote(t))
+	for _, fk := range sortedKeys(to.fks) {
+		if from.fks[fk] == to.fks[fk] {
+			out = append(out, d.addConstraint(t, fk, to.fks[fk]))
+		}
+	}
+	return out
+}
+
+type ambiguousDefault struct {
+	col *column
+	raw string
+}
+
+func tidbExpressionDefaults(ctx context.Context, conn *sql.Conn, tbl string, cols []ambiguousDefault) error {
+	var name, create string
+	if err := conn.QueryRowContext(ctx, "SHOW CREATE TABLE "+myQuote(tbl)).Scan(&name, &create); err != nil {
+		return err
+	}
+	for _, line := range strings.Split(create, "\n") {
+		line = strings.TrimSpace(line)
+		for _, a := range cols {
+			if strings.HasPrefix(line, myQuote(a.col.name)+" ") && strings.Contains(line, " DEFAULT "+a.raw) {
+				a.col.def = "(" + a.raw + ")"
+			}
+		}
+	}
+	return nil
 }

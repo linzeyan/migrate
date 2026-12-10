@@ -154,7 +154,6 @@ th, td { text-align: left; padding: 0.6rem 0.75rem; border-bottom: 1px solid var
 th { font-weight: 650; }
 thead th { font: 600 0.75rem var(--display); text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
 .yes { font-weight: 600; }
-.no { color: var(--muted); }
 .scroll { overflow-x: auto; }
 .notes { color: var(--muted); font-size: 0.9375rem; max-width: 46rem; }
 
@@ -404,7 +403,7 @@ orders: applied 3 changed rows</code></pre>
             <tr><th scope="row">CockroachDB</th><td><code>cockroachdb://</code></td><td>DML only, or fully with <code>autocommit_before_ddl=false</code></td><td class="yes">Yes</td></tr>
             <tr><th scope="row">MySQL, MariaDB</th><td><code>mysql://</code></td><td>DML only</td><td class="yes">Yes</td></tr>
             <tr><th scope="row">TiDB</th><td><code>tidb://</code></td><td>DML only</td><td class="yes">Yes</td></tr>
-            <tr><th scope="row">SQL Server</th><td><code>sqlserver://</code></td><td class="yes">Fully</td><td class="no">No</td></tr>
+            <tr><th scope="row">SQL Server</th><td><code>sqlserver://</code></td><td class="yes">Fully</td><td class="yes">Yes</td></tr>
             <tr><th scope="row">SQLite</th><td><code>sqlite://</code></td><td class="yes">Fully</td><td class="yes">Yes</td></tr>
           </tbody>
         </table>

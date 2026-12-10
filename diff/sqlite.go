@@ -170,7 +170,71 @@ func inspectSQLiteTable(ctx context.Context, conn *sql.Conn, t *table) error {
 			t.checks[key] = expr
 		}
 	}
+	sqliteClauses(t, toks)
 	return nil
+}
+
+func sqliteClauses(t *table, toks []token) {
+	open := slices.IndexFunc(toks, func(tk token) bool { return tk.text == "(" })
+	if open < 0 {
+		return
+	}
+	end := matching(toks, open)
+	var items [][]token
+	start, depth := open+1, 0
+	for i := open + 1; i <= end; i++ {
+		switch toks[i].text {
+		case "(":
+			depth++
+		case ")":
+			if depth > 0 {
+				depth--
+				continue
+			}
+			fallthrough
+		case ",":
+			if depth == 0 {
+				items = append(items, toks[start:i])
+				start = i + 1
+			}
+		}
+	}
+	for _, item := range items {
+		if len(item) == 0 {
+			continue
+		}
+		var clauses []string
+		depth := 0
+		for i, tk := range item {
+			switch tk.text {
+			case "(":
+				depth++
+			case ")":
+				depth--
+			}
+			if depth != 0 || i+1 >= len(item) {
+				continue
+			}
+			switch strings.ToUpper(tk.text) {
+			case "COLLATE":
+				clauses = append(clauses, "COLLATE "+strings.ToUpper(unquote(item[i+1].text)))
+			case "CONFLICT":
+				clauses = append(clauses, "ON CONFLICT "+strings.ToUpper(item[i+1].text))
+			}
+		}
+		if len(clauses) == 0 {
+			continue
+		}
+		switch strings.ToUpper(item[0].text) {
+		case "CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "FOREIGN":
+			key := strings.ToUpper(joinTokens(item))
+			t.checks[key] = key
+			continue
+		}
+		if c := t.column(unquote(item[0].text)); c != nil {
+			c.extra = strings.TrimSpace(c.extra + " " + strings.Join(clauses, " "))
+		}
+	}
 }
 
 func sqliteTableChanged(from, to *table) bool {
@@ -234,7 +298,7 @@ func planSQLite(from, to *schemaModel) (stmts []string, transactional bool) {
 			tmp := "new_" + name
 			var common []string
 			for _, c := range tt.columns {
-				if o := ft.column(c.name); o != nil && o.extra == "" && c.extra == "" {
+				if o := ft.column(c.name); o != nil && !strings.HasPrefix(o.extra, "generated") && !strings.HasPrefix(c.extra, "generated") {
 					common = append(common, sqliteQuote(c.name))
 				}
 			}
