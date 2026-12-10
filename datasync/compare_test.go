@@ -1,12 +1,8 @@
 package datasync
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
-	"math/big"
-	"strings"
 	"testing"
 	"time"
 
@@ -74,98 +70,6 @@ func readTable(t *testing.T, tg testdb.Target, name string) (*table, []map[strin
 		out = append(out, m)
 	}
 	return tbl, out
-}
-
-// sameValue compares a value read back from the target with the canonical
-// value written to the source, by the source column's kind. Times may differ
-// by less than tol, the target's precision.
-func sameValue(k kind, want, got any, tol time.Duration) bool {
-	if want == nil || got == nil {
-		return want == nil && got == nil
-	}
-	switch k {
-	case kindDecimal:
-		a, ok1 := new(big.Rat).SetString(fmt.Sprint(want))
-		b, ok2 := new(big.Rat).SetString(fmt.Sprint(got))
-		return ok1 && ok2 && a.Cmp(b) == 0
-	case kindBytes:
-		g, ok := got.([]byte)
-		return ok && bytes.Equal(want.([]byte), g)
-	case kindDate, kindTimestamp, kindTimestampTZ:
-		g, ok := got.(time.Time)
-		if !ok {
-			return false
-		}
-		d := want.(time.Time).Sub(g)
-		return d == 0 || d.Abs() < tol
-	case kindTime:
-		w, _ := toTimeOfDay(want)
-		g, err := toTimeOfDay(got)
-		return err == nil && w == g
-	case kindJSON:
-		s, ok := got.(string)
-		return ok && sameJSON(want.(string), s)
-	case kindUUID:
-		s, ok := got.(string)
-		return ok && strings.EqualFold(want.(string), strings.TrimSpace(s))
-	}
-	return want == got
-}
-
-func sameJSON(a, b string) bool {
-	var x, y any
-	da, db := json.NewDecoder(strings.NewReader(a)), json.NewDecoder(strings.NewReader(b))
-	da.UseNumber()
-	db.UseNumber()
-	if da.Decode(&x) != nil || db.Decode(&y) != nil {
-		return false
-	}
-	return jsonEqual(x, y)
-}
-
-func jsonEqual(x, y any) bool {
-	switch a := x.(type) {
-	case json.Number:
-		b, ok := y.(json.Number)
-		if !ok {
-			return false
-		}
-		ra, ok1 := new(big.Rat).SetString(string(a))
-		rb, ok2 := new(big.Rat).SetString(string(b))
-		return ok1 && ok2 && ra.Cmp(rb) == 0
-	case map[string]any:
-		b, ok := y.(map[string]any)
-		if !ok || len(a) != len(b) {
-			return false
-		}
-		for k, v := range a {
-			w, ok := b[k]
-			if !ok || !jsonEqual(v, w) {
-				return false
-			}
-		}
-		return true
-	case []any:
-		b, ok := y.([]any)
-		if !ok || len(a) != len(b) {
-			return false
-		}
-		for i := range a {
-			if !jsonEqual(a[i], b[i]) {
-				return false
-			}
-		}
-		return true
-	}
-	return x == y
-}
-
-func precision(family string) time.Duration {
-	switch family {
-	case "postgres", "mysql":
-		return time.Microsecond
-	}
-	return 0
 }
 
 func show(v any) string {

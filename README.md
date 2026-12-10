@@ -135,7 +135,11 @@ A flag beats its environment variable (`DATABASE_URL`, `SYNC_SOURCE_URL`,
 …), which beats `[env.NAME]`, which beats the top level of the file.
 `${NAME}` is replaced with the environment variable `NAME`, so passwords stay
 out of the file; an unset variable is an error, and so is a key migrate does
-not know. `dir` is relative to the file.
+not know. Values are checked when the file is read, every problem listed at
+once: URLs with a scheme migrate does not know, a `names` that is neither
+`keep` nor `convention`, a `types` or `add` key that is not `table.column`,
+an `add` without `type` or `expr`, an empty rule. `migrate sync check` goes
+further and connects. `dir` is relative to the file.
 
 ### Checked before it runs
 
@@ -289,8 +293,9 @@ Sync reads the source's current schema and writes to the target's. Pick
 another one in the URL: `?search_path=sales` on PostgreSQL, the database in
 the path on MySQL, and on SQL Server the login's default schema (`ALTER USER
 … WITH DEFAULT_SCHEMA = sales`). For several schemas, give each its own
-`--job`, or its own `[sync.JOB]` in `migrate.toml`. `migrate sync status --target …` shows how far a
-job got:
+`--job`, or its own `[sync.JOB]` in `migrate.toml`.
+
+`migrate sync status --target …` shows how far a job got:
 
 ```text
 job default
@@ -298,6 +303,24 @@ job default
   users    copied, 120000 rows, 2026-12-10T09:11:02Z
   changes  4 changed rows applied, at mysql-bin.000012:91822, 2026-12-10T09:30:15Z
 ```
+
+`migrate sync check` runs every check a sync runs before it writes — the
+tables, the rules, the target's names and types, and every source value a
+`--type` could change — and writes nothing. `migrate sync verify` compares
+the source with a SQL target row by row by primary key, with the same rules,
+and lists rows missing, different or extra on the target (exit status 1 when
+any table differs):
+
+```text
+orders: 845210 rows match
+users: 120000 rows; 1 missing, 2 different, 0 extra on the target
+  missing row id=88
+  row id=91 differs in email: source a@x.test, target b@x.test
+```
+
+Rows that change while it runs can show as different; run it when the source
+is quiet. Columns from `--target-add` are not compared, and `--target-where`
+and `--on-delete` leave differences on purpose.
 
 A changed row is read again from the source by its primary key and written as
 it is now, or deleted when the source no longer has it, so the target ends up

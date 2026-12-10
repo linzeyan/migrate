@@ -130,6 +130,8 @@ type Options struct {
 	// SourceURL is the source's URL, needed by Sync to read the change log
 	// of MySQL, MariaDB and PostgreSQL over a replication connection.
 	SourceURL string
+	// check makes run stop once everything is checked, before it writes.
+	check bool
 	// Once makes Sync return once it has applied every change the source
 	// committed before the copy finished, instead of following changes
 	// until ctx is cancelled.
@@ -241,6 +243,14 @@ func open(ctx context.Context, db *sql.DB, d migrate.Dialect) (*endpoint, error)
 	return &endpoint{conn: conn, family: f}, nil
 }
 
+// Check runs every check Copy and Sync run before they write — the
+// tables, the rules, the target's names and types, and every source value
+// a conversion could change — and writes nothing.
+func Check(ctx context.Context, opts Options) error {
+	opts.check = true
+	return runOnce(ctx, opts, false)
+}
+
 // Copy copies the source's tables to the target, continuing an earlier,
 // interrupted copy of the same job. A table that is already complete for
 // the job is not copied again; Drop forgets a job.
@@ -301,6 +311,9 @@ func runOnce(ctx context.Context, opts Options, following bool) error {
 	}
 	if err := dst.prepare(ctx, src, opts, tables); err != nil {
 		return err
+	}
+	if opts.check {
+		return nil
 	}
 	states, err := dst.states(ctx)
 	if err != nil {

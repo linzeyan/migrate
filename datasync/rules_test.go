@@ -232,3 +232,30 @@ func TestTablePatternsAndExclusions(t *testing.T) {
 		}
 	}
 }
+
+// Verify finds rows the target lost, changed or gained, with the job's
+// rules applied to what it compares.
+func TestVerifyFindsWhatDiffers(t *testing.T) {
+	eachFollower(t, func(t *testing.T, src, dst testdb.Target) {
+		createOrders(t, src)
+		opts := ruleOpts(src, dst)
+		opts.Batch = 1
+		if err := Copy(context.Background(), opts); err != nil {
+			t.Fatal(err)
+		}
+		checks, err := Verify(context.Background(), opts)
+		if err != nil || len(checks) != 1 || !checks[0].OK() || checks[0].Rows != 2 {
+			t.Fatalf("right after the copy: %+v %v", checks, err)
+		}
+		exec(t, dst, `DELETE FROM sales WHERE id = 1`, `UPDATE sales SET total = 99 WHERE id = 3`,
+			`INSERT INTO sales (id, status, quantity, total) VALUES (7, 'x', 1, 1), (8, 'y', 1, 1)`)
+		checks, err = Verify(context.Background(), opts)
+		if err != nil || len(checks) != 1 {
+			t.Fatal(checks, err)
+		}
+		c := checks[0]
+		if c.Missing != 1 || c.Different != 1 || c.Extra != 2 || !strings.Contains(strings.Join(c.Examples, "\n"), "differs in total") {
+			t.Fatalf("got %+v", c)
+		}
+	})
+}

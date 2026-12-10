@@ -3,6 +3,7 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -10,6 +11,8 @@ import (
 	"strings"
 
 	"github.com/BurntSushi/toml"
+	"github.com/linzeyan/migrate/datasync"
+	"github.com/linzeyan/migrate/dburl"
 )
 
 // DefaultConfig is the file read from the working directory when neither
@@ -117,6 +120,9 @@ func loadConfig(path, env string) (config, error) {
 	if err := c.expand(); err != nil {
 		return config{}, fmt.Errorf("config %s: %w", path, err)
 	}
+	if problems := c.check(); len(problems) > 0 {
+		return config{}, fmt.Errorf("config %s:\n  %s", path, strings.Join(problems, "\n  "))
+	}
 	if c.Dir != "" && !filepath.IsAbs(c.Dir) {
 		c.Dir = filepath.Join(filepath.Dir(path), c.Dir)
 	}
@@ -155,4 +161,64 @@ func (c *config) expand() error {
 		c.sync[job] = s
 	}
 	return errors.Join(errs...)
+}
+
+// check lists the values of the file that cannot work, before anything
+// connects: URLs, name styles and the shape of each sync rule.
+func (c *config) check() []string {
+	var problems []string
+	url := func(where, u string) {
+		if u == "" || datasync.IsDocumentURL(u) {
+			return
+		}
+		if _, err := dburl.Dialect(u); err != nil {
+			problems = append(problems, fmt.Sprintf("%s: %v", where, err))
+		}
+	}
+	url("database", c.Database)
+	url("dev_url", c.DevURL)
+	jobs := slices.Sorted(maps.Keys(c.sync))
+	for _, job := range jobs {
+		s := c.sync[job]
+		at := func(key string) string { return "sync." + job + "." + key }
+		url(at("source"), s.Source)
+		url(at("target"), s.Target)
+		if _, err := datasync.ParseNames(s.Names); err != nil {
+			problems = append(problems, at("names")+": "+err.Error())
+		}
+		column := func(key, spec string) {
+			if tbl, col, ok := strings.Cut(spec, "."); !ok || tbl == "" || col == "" {
+				problems = append(problems, fmt.Sprintf("%s: %q is not table.column", at(key), spec))
+			}
+		}
+		for spec := range s.Types {
+			column("types", spec)
+		}
+		for spec, a := range s.Add {
+			column("add", spec)
+			if a.Type == "" || a.Expr == "" {
+				problems = append(problems, fmt.Sprintf("%s: %q needs type and expr", at("add"), spec))
+			}
+		}
+		for spec, a := range s.TargetAdd {
+			column("target_add", spec)
+			if a.Expr == "" {
+				problems = append(problems, fmt.Sprintf("%s: %q needs expr", at("target_add"), spec))
+			}
+		}
+		for tbl, cols := range s.Columns {
+			if len(cols) == 0 {
+				problems = append(problems, fmt.Sprintf("%s: %q lists no columns", at("columns"), tbl))
+			}
+		}
+		for key, m := range map[string]map[string]string{"rename": s.Rename, "where": s.Where, "target_where": s.TargetWhere, "on_delete": s.OnDelete} {
+			for k, v := range m {
+				if strings.TrimSpace(v) == "" {
+					problems = append(problems, fmt.Sprintf("%s: %q is empty", at(key), k))
+				}
+			}
+		}
+	}
+	slices.Sort(problems)
+	return problems
 }

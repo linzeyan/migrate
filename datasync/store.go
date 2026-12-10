@@ -86,6 +86,9 @@ func (s *sqlStore) prepare(ctx context.Context, src *endpoint, opts Options, tab
 	if len(problems) > 0 {
 		return fmt.Errorf("cannot copy:\n  %s", strings.Join(problems, "\n  "))
 	}
+	if opts.check {
+		return nil
+	}
 	return ensureTable(ctx, s.dst, "", stateTable, nil, s.fold, nil)
 }
 

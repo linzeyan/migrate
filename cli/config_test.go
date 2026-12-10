@@ -311,3 +311,62 @@ users = "kind = 'nobody'"
 		t.Fatalf("a malformed --add is a usage error: %d %q", code, stderr)
 	}
 }
+
+// A config file with values that cannot work is refused when it is read,
+// listing every problem, before anything connects.
+func TestConfigValuesAreCheckedWhenRead(t *testing.T) {
+	clearEnv(t)
+	dir := t.TempDir()
+	writeConfig(t, dir, `
+database = "nosuch://x"
+[sync.a]
+source = "sqlite://a.db"
+target = "sqlite://b.db"
+names = "camel"
+[sync.a.types]
+age = "int"
+[sync.a.add]
+"t.c" = { expr = "1" }
+[sync.a.where]
+t = " "
+`)
+	_, err := loadConfig(filepath.Join(dir, "migrate.toml"), "")
+	if err == nil {
+		t.Fatal("want an error")
+	}
+	for _, want := range []string{"database: unsupported", "sync.a.names", `sync.a.types: "age" is not table.column`, `sync.a.add: "t.c" needs type and expr`, `sync.a.where: "t" is empty`} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("%v\nlacks %q", err, want)
+		}
+	}
+}
+
+// sync check runs the checks and writes nothing.
+func TestSyncCheckWritesNothing(t *testing.T) {
+	clearEnv(t)
+	dir := t.TempDir()
+	t.Chdir(dir)
+	src, _, err := dburl.Open("sqlite://" + filepath.Join(dir, "a.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	if _, err := src.Exec(`CREATE TABLE users (id INTEGER PRIMARY KEY, age TEXT); INSERT INTO users VALUES (1, 'old')`); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"sync", "check", "--source", "sqlite://a.db", "--target", "sqlite://b.db"}
+	if code, out, stderr := runCLI(t, args...); code != 0 || out != "job default: ready to sync\n" {
+		t.Fatalf("check: %d %q %q", code, out, stderr)
+	}
+	if code, _, stderr := runCLI(t, append(args, "--type", "users.age=integer")...); code != 1 || !strings.Contains(stderr, `"old"`) {
+		t.Fatalf("a value that would not survive: %d %q", code, stderr)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "b.db")); err == nil {
+		dst, _, _ := dburl.Open("sqlite://" + filepath.Join(dir, "b.db"))
+		defer dst.Close()
+		var n int
+		if err := dst.QueryRow(`SELECT COUNT(*) FROM sqlite_master`).Scan(&n); err != nil || n != 0 {
+			t.Fatalf("check wrote %d objects to the target (%v)", n, err)
+		}
+	}
+}

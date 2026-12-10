@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -133,6 +134,11 @@ Commands:
                                     unique constraints on the tables sync creates
                   an interrupted run continues where it stopped
   sync status     show how far a job got on --target
+  sync check      run every check sync runs before writing (URLs, tables,
+                  rules, names, types, values that would not fit), and write
+                  nothing
+  sync verify     compare the source with a SQL target row by row, with the
+                  job's rules; exits 1 and lists examples when they differ
   sync drop       forget a job's checkpoint so the next sync starts over;
                   with --source, also remove the slot, capture or triggers
                   sync added there
@@ -724,10 +730,13 @@ func version() string {
 }
 
 func runSync(ctx context.Context, g globals, rest []string, stdout io.Writer) error {
-	drop := len(rest) == 1 && rest[0] == "drop"
-	status := len(rest) == 1 && rest[0] == "status"
-	if len(rest) > 0 && !drop && !status {
-		return usageError{fmt.Sprintf("unexpected argument %q", rest[0])}
+	sub := ""
+	if len(rest) > 0 {
+		sub = rest[0]
+	}
+	drop, status := sub == "drop", sub == "status"
+	if len(rest) > 1 || !slices.Contains([]string{"", "drop", "status", "verify", "check"}, sub) {
+		return usageError{fmt.Sprintf("unexpected argument %q", rest[len(rest)-1])}
 	}
 	if g.target == "" {
 		return usageError{"no target: pass --target or set SYNC_TARGET_URL"}
@@ -804,9 +813,18 @@ func runSync(ctx context.Context, g globals, rest []string, stdout io.Writer) er
 			}
 		},
 	}
-	if g.copyOnly {
+	switch {
+	case sub == "verify":
+		return verifySync(ctx, opts, stdout)
+	case sub == "check":
+		if err := datasync.Check(ctx, opts); err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "job %s: ready to sync\n", g.job)
+		return nil
+	case g.copyOnly:
 		err = datasync.Copy(ctx, opts)
-	} else {
+	default:
 		err = datasync.Sync(ctx, opts)
 	}
 	if errors.Is(err, context.Canceled) {
@@ -816,6 +834,36 @@ func runSync(ctx context.Context, g globals, rest []string, stdout io.Writer) er
 		fmt.Fprintln(stdout, "stopped; run the same command again to continue")
 	}
 	return err
+}
+
+// verifySync prints what datasync.Verify found and fails when a table
+// differs.
+func verifySync(ctx context.Context, opts datasync.Options, stdout io.Writer) error {
+	checks, err := datasync.Verify(ctx, opts)
+	if err != nil {
+		return err
+	}
+	bad := 0
+	for _, c := range checks {
+		switch {
+		case c.Problem != "":
+			fmt.Fprintf(stdout, "%s: %s\n", c.Table, c.Problem)
+		case c.OK():
+			fmt.Fprintf(stdout, "%s: %d rows match\n", c.Table, c.Rows)
+		default:
+			fmt.Fprintf(stdout, "%s: %d rows; %d missing, %d different, %d extra on the target\n", c.Table, c.Rows, c.Missing, c.Different, c.Extra)
+			for _, e := range c.Examples {
+				fmt.Fprintf(stdout, "  %s\n", e)
+			}
+		}
+		if !c.OK() {
+			bad++
+		}
+	}
+	if bad > 0 {
+		return fmt.Errorf("%d of %d tables differ", bad, len(checks))
+	}
+	return nil
 }
 
 // splitList reads a comma-separated list, dropping blanks.

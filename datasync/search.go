@@ -128,6 +128,9 @@ func (s *searchStore) prepare(ctx context.Context, src *endpoint, opts Options, 
 	if problems = append(problems, more...); len(problems) > 0 {
 		return fmt.Errorf("cannot copy:\n  %s", strings.Join(problems, "\n  "))
 	}
+	if opts.check {
+		return nil
+	}
 	return s.ensureIndex(ctx, StateTable, map[string]any{
 		"job": map[string]any{"type": "keyword"}, "tbl": map[string]any{"type": "keyword"},
 		"done": map[string]any{"type": "boolean"}, "last_key": map[string]any{"type": "keyword", "index": false, "doc_values": false},

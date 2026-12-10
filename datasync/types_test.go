@@ -1,6 +1,7 @@
 package datasync
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"strings"
@@ -205,6 +206,10 @@ func TestCopyEveryTypeBetweenEveryPair(t *testing.T) {
 			kinds[c.name] = c.kind
 		}
 		tbl := checkRows(t, dst, "types", kinds, typeRows())
+		checks, err := Verify(context.Background(), Options{Source: src.DB, SourceDialect: src.Dialect, Target: dst.DB, TargetDialect: dst.Dialect, Batch: 2})
+		if err != nil || len(checks) != 1 || !checks[0].OK() {
+			t.Fatalf("Verify after the copy: %+v %v", checks, err)
+		}
 		back := testdb.Open(t, src.Name)
 		if err := copyAll(t, dst, back, 3); err != nil {
 			t.Fatalf("copying back to %s: %v", src.Name, err)
