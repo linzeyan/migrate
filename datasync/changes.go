@@ -206,11 +206,52 @@ func reshaped(ctx context.Context, src *endpoint, cross bool, tables []*table, w
 	}
 	for _, t := range tables {
 		i := slices.IndexFunc(now, func(x *table) bool { return x.name == t.name })
+		if i >= 0 && !sameShape(t, now[i]) {
+			if added := grown(t, now[i]); added != nil {
+				return &schemaChange{table: t.name, added: added}
+			}
+		}
 		if i < 0 || !sameShape(t, now[i]) {
 			return fmt.Errorf("%s changed on the source (%s); copy it again", t.name, why)
 		}
 	}
 	return nil
+}
+
+// schemaChange is what a feed stops with when a synced table gained
+// columns after its last one on the source: Sync adds them to the target,
+// copies the table again and goes on.
+type schemaChange struct {
+	table string
+	added []string
+}
+
+func (e *schemaChange) Error() string {
+	return fmt.Sprintf("%s gained columns %s on the source", e.table, strings.Join(e.added, ", "))
+}
+
+// grown returns the columns b has after the columns of a, when b is a with
+// columns added at the end and the same primary key.
+func grown(a, b *table) []string {
+	cols := a.sourceCols()
+	if len(b.cols) <= len(cols) || len(a.key) != len(b.key) {
+		return nil
+	}
+	for i, c := range cols {
+		if c.name != b.cols[i].name || c.native != b.cols[i].native {
+			return nil
+		}
+	}
+	for i, k := range a.key {
+		if k.name != b.key[i].name {
+			return nil
+		}
+	}
+	var added []string
+	for _, c := range b.cols[len(cols):] {
+		added = append(added, c.name)
+	}
+	return added
 }
 
 func sameShape(a, b *table) bool {

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -297,9 +298,9 @@ func waitForTable(t *testing.T, dst testdb.Target, name string, done chan error)
 	t.Fatalf("the copy of %s did not finish", name)
 }
 
-// TestSyncStopsWhenASyncedTableChangesShape alters a table on the source
-// while Sync follows it; Sync must stop and say which table to copy again,
-// and so must the next run.
+// TestSyncStopsWhenASyncedTableChangesShape drops a column of a table on
+// the source while Sync follows it; Sync must stop and say which table to
+// copy again.
 func TestSyncStopsWhenASyncedTableChangesShape(t *testing.T) {
 	for _, s := range followers {
 		t.Run(s, func(t *testing.T) {
@@ -318,11 +319,7 @@ func TestSyncStopsWhenASyncedTableChangesShape(t *testing.T) {
 				}
 				time.Sleep(100 * time.Millisecond)
 			}
-			add := `ALTER TABLE items ADD COLUMN extra int`
-			if s == "sqlserver" {
-				add = `ALTER TABLE items ADD extra int`
-			}
-			exec(t, src, add, `INSERT INTO items (id, extra) VALUES (99, 1)`)
+			exec(t, src, `ALTER TABLE items DROP COLUMN note`, `INSERT INTO items (id, name) VALUES (99, 'x')`)
 			select {
 			case err := <-done:
 				if err == nil || !strings.Contains(err.Error(), "items changed on the source") {
@@ -330,10 +327,6 @@ func TestSyncStopsWhenASyncedTableChangesShape(t *testing.T) {
 				}
 			case <-time.After(20 * time.Second):
 				t.Fatal("Sync did not stop after the table changed")
-			}
-			opts.Once = true
-			if err := Sync(context.Background(), opts); err == nil || !strings.Contains(err.Error(), "extra") {
-				t.Fatalf("next run: got %v, want an error naming the new column", err)
 			}
 		})
 	}
@@ -603,4 +596,121 @@ func TestSyncStopsWhenASyncedTableIsRecreated(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestSyncAddsColumnsTheSourceGains adds a column with a default to a table
+// while Sync follows it: the target gets the column, the rows that already
+// existed get the default the source filled in without logging a change,
+// and changes keep flowing.
+func TestSyncAddsColumnsTheSourceGains(t *testing.T) {
+	for i, s := range followers {
+		if s == "sqlserver" {
+			continue // TestSyncStopsWhenSQLServerGainsColumns
+		}
+		d := engines[(i+1)%len(engines)]
+		t.Run(s+"_to_"+d, func(t *testing.T) { syncAddsColumns(t, openSource(t, s), testdb.Open(t, d)) })
+	}
+}
+
+func syncAddsColumns(t *testing.T, src, dst testdb.Target) {
+	createFollowTables(t, src, 3)
+	opts := syncOpts(src, dst, 10)
+	opts.Once = false
+	var added atomic.Value
+	opts.Progress = func(p Progress) {
+		if len(p.Added) > 0 {
+			added.Store(strings.Join(p.Added, ","))
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- Sync(ctx, opts) }()
+	waitForTable(t, dst, "pairs", done)
+	add := `ALTER TABLE items ADD COLUMN extra varchar(20) NOT NULL DEFAULT 'd'`
+	if fam(src) == "sqlserver" {
+		add = `ALTER TABLE items ADD extra varchar(20) NOT NULL DEFAULT 'd'`
+	}
+	exec(t, src, add, `UPDATE items SET extra = 'e', qty = 7 WHERE id = 1`, `INSERT INTO items (id, name, extra) VALUES (99, 'x', 'n')`)
+	deadline := time.Now().Add(60 * time.Second)
+	for m := mismatch(t, src, dst, "items"); m != ""; m = mismatch(t, src, dst, "items") {
+		select {
+		case err := <-done:
+			t.Fatalf("Sync stopped: %v", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the target did not catch up with the new column: %s", m)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if added.Load() != "extra" {
+		t.Fatalf("Progress reported added columns %v, want extra", added.Load())
+	}
+	exec(t, src, `UPDATE items SET extra = 'later' WHERE id = 2`)
+	deadline = time.Now().Add(30 * time.Second)
+	for m := mismatch(t, src, dst, "items"); m != ""; m = mismatch(t, src, dst, "items") {
+		if time.Now().After(deadline) {
+			t.Fatalf("changes stopped after the column was added: %s", m)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// SQL Server's change data capture does not capture a column added after
+// it was enabled, so Sync stops and says so.
+func TestSyncStopsWhenSQLServerGainsColumns(t *testing.T) {
+	src, dst := openSource(t, "sqlserver"), testdb.Open(t, "sqlite")
+	createFollowTables(t, src, 3)
+	opts := syncOpts(src, dst, 10)
+	if err := Sync(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	exec(t, src, `ALTER TABLE items ADD extra int`, `INSERT INTO items (id, name, extra) VALUES (99, 'x', 1)`)
+	if err := Sync(context.Background(), opts); err == nil || !strings.Contains(err.Error(), "does not capture columns added") {
+		t.Fatalf("got %v, want an error saying change data capture misses the new column", err)
+	}
+}
+
+// A column added while Sync was not running reaches the target on the next
+// run, with the value the source gave the rows that already existed.
+func TestSyncAddsColumnsAddedWhileStopped(t *testing.T) {
+	alter := func(t *testing.T, src testdb.Target) {
+		exec(t, src, `ALTER TABLE items ADD COLUMN extra varchar(20) NOT NULL DEFAULT 'd'`, `UPDATE items SET qty = 5 WHERE id = 2`)
+	}
+	for _, d := range engines {
+		t.Run("sqlite_to_"+d, func(t *testing.T) {
+			src, dst := openSource(t, "sqlite"), testdb.Open(t, d)
+			createFollowTables(t, src, 3)
+			opts := syncOpts(src, dst, 2)
+			if err := Sync(context.Background(), opts); err != nil {
+				t.Fatal(err)
+			}
+			alter(t, src)
+			if err := Sync(context.Background(), opts); err != nil {
+				t.Fatal(err)
+			}
+			if m := mismatch(t, src, dst, "items"); m != "" {
+				t.Fatal(m)
+			}
+		})
+	}
+	eachDocTarget(t, func(t *testing.T, dst docTarget) {
+		src := openSource(t, "sqlite")
+		createFollowTables(t, src, 3)
+		opts := docOpts(src, dst, 2)
+		if err := Sync(context.Background(), opts); err != nil {
+			t.Fatal(err)
+		}
+		alter(t, src)
+		if err := Sync(context.Background(), opts); err != nil {
+			t.Fatal(err)
+		}
+		if m := docMismatch(t, src, dst, "items", opts); m != "" {
+			t.Fatal(m)
+		}
+	})
 }

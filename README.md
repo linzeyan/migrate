@@ -295,10 +295,17 @@ job default
 A changed row is read again from the source by its primary key and written as
 it is now, or deleted when the source no longer has it, so the target ends up
 equal to the source whatever order changes arrive in; `TRUNCATE` empties the
-target table too. Altering a synced table
-on the source (`ALTER TABLE`, `DROP TABLE`, or dropping and creating it again
-while sync was not running) stops the sync with an error that names the table; drop it on the target and run `sync drop`, or sync it under
-another `--job`.
+target table too.
+
+A column added at the end of a synced table on the source, while sync runs
+or while it is stopped, is added to the target too, and the table is copied
+again, so the rows that existed get the value the source gave them. SQL
+Server is the exception: change data capture does not capture a column added
+after it was enabled, so sync stops and asks for `sync drop --source …` and a
+new copy. Any other change (dropping or changing a column, a new primary key,
+`DROP TABLE`, or dropping and creating it again while sync was not running)
+stops the sync with an error that names the table; drop it on the target and
+run `sync drop`, or sync it under another `--job`.
 
 Every table needs a primary key, and the copy refuses to start — listing every
 problem — when one has none or uses a type it cannot carry (PostgreSQL ranges,

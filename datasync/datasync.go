@@ -145,6 +145,9 @@ type Progress struct {
 	// Emptied is set when the batch emptied the table, as the source's
 	// TRUNCATE did.
 	Emptied bool
+	// Added names the columns the table gained on the source while Sync
+	// followed it; Sync adds them to the target and copies the table again.
+	Added []string
 }
 
 var stateTable = &table{name: StateTable}
@@ -229,6 +232,19 @@ func Copy(ctx context.Context, opts Options) error {
 }
 
 func run(ctx context.Context, opts Options, following bool) error {
+	for {
+		err := runOnce(ctx, opts, following)
+		var grew *schemaChange
+		if !following || !errors.As(err, &grew) {
+			return err
+		}
+		if opts.Progress != nil {
+			opts.Progress(Progress{Table: grew.table, Added: grew.added})
+		}
+	}
+}
+
+func runOnce(ctx context.Context, opts Options, following bool) error {
 	if opts.Job == "" {
 		opts.Job = DefaultJob
 	}
@@ -284,8 +300,16 @@ func run(ctx context.Context, opts Options, following bool) error {
 			}
 		}
 	}
+	for _, t := range tables {
+		_, t.grow = states[t.name]
+	}
 	if err := dst.createTables(ctx, tables); err != nil {
 		return err
+	}
+	for _, t := range tables {
+		if t.recopy {
+			states[t.name] = state{}
+		}
 	}
 	for _, t := range tables {
 		st := states[t.name]
@@ -489,7 +513,11 @@ func tableExists(ctx context.Context, e *endpoint, name string) (bool, error) {
 // ensureTable creates t on the target unless a table of that name exists,
 // in which case it must have every column t has. existing is the target's
 // tables; nil means look the name up. fold is how the target compares names.
-func ensureTable(ctx context.Context, dst *endpoint, srcFamily string, t *table, existing []*table, fold folding) error {
+//
+// When t.grow is set, the columns of t the target table lacks are added,
+// after reset makes the table's checkpoint say nothing is copied, and
+// t.recopy is set.
+func ensureTable(ctx context.Context, dst *endpoint, srcFamily string, t *table, existing []*table, fold folding, reset func() error) error {
 	if existing == nil {
 		ok, err := tableExists(ctx, dst, t.out())
 		if err != nil || ok {
@@ -509,6 +537,13 @@ func ensureTable(ctx context.Context, dst *endpoint, srcFamily string, t *table,
 				missing = append(missing, n)
 			}
 		}
+		if len(missing) > 0 && t.grow {
+			if err := reset(); err != nil {
+				return err
+			}
+			t.recopy = true
+			return addColumns(ctx, dst, srcFamily, t, existing[i].name, missing)
+		}
 		if len(missing) > 0 {
 			return fmt.Errorf("target table %s has no column %s; add it or drop the table", existing[i].name, strings.Join(missing, ", "))
 		}
@@ -520,6 +555,34 @@ func ensureTable(ctx context.Context, dst *endpoint, srcFamily string, t *table,
 	}
 	if _, err := dst.conn.ExecContext(ctx, ddl); err != nil {
 		return fmt.Errorf("create %s on the target: %w\n%s", t.out(), err, ddl)
+	}
+	return nil
+}
+
+// addColumns adds to the target table the columns of t named missing, which
+// the job's earlier runs did not copy: columns the source table gained.
+func addColumns(ctx context.Context, dst *endpoint, srcFamily string, t *table, name string, missing []string) error {
+	add := "ADD COLUMN "
+	if dst.family == "sqlserver" {
+		add = "ADD "
+	}
+	for _, n := range missing {
+		var typ string
+		var err error
+		if i := slices.IndexFunc(t.cols, func(c *column) bool { return c.out() == n }); i >= 0 {
+			typ, err = columnType(dst.family, srcFamily, t.cols[i], keyBudget(dst.family, t, t.cols[i]))
+		} else if j := slices.IndexFunc(t.targetAdd, func(x targetExpr) bool { return x.name == n }); j >= 0 && t.targetAdd[j].typ != "" {
+			typ = t.targetAdd[j].typ
+		} else {
+			err = fmt.Errorf("target table %s has no column %s; add it or drop the table", name, n)
+		}
+		if err != nil {
+			return err
+		}
+		q := "ALTER TABLE " + quoteIdent(dst.family, name) + " " + add + quoteIdent(dst.family, n) + " " + typ
+		if _, err := dst.conn.ExecContext(ctx, q); err != nil {
+			return fmt.Errorf("add %s to %s on the target: %w", n, name, err)
+		}
 	}
 	return nil
 }

@@ -8,6 +8,7 @@ import (
 	"math/big"
 	"net/url"
 	"strconv"
+	"slices"
 	"strings"
 	"time"
 
@@ -26,6 +27,10 @@ type mongoStore struct {
 	types   map[*column]string
 	keys    map[*table][]int
 	ordered *options.BulkWriteOptionsBuilder
+	// fields are the fields each table's documents get, by source table,
+	// kept in its checkpoint: a collection has no schema to tell which
+	// columns an earlier run copied.
+	fields map[string][]string
 }
 
 func openMongoStore(ctx context.Context, opts Options) (*mongoStore, error) {
@@ -46,7 +51,7 @@ func openMongoStore(ctx context.Context, opts Options) (*mongoStore, error) {
 		return nil, err
 	}
 	return &mongoStore{
-		client: client, db: client.Database(name), job: opts.Job, batch: opts.Batch, keys: map[*table][]int{},
+		client: client, db: client.Database(name), job: opts.Job, batch: opts.Batch, keys: map[*table][]int{}, fields: map[string][]string{},
 		ordered: options.BulkWrite().SetOrdered(false),
 	}, nil
 }
@@ -88,7 +93,38 @@ func (s *mongoStore) prepare(_ context.Context, _ *endpoint, opts Options, table
 	return nil
 }
 
-func (s *mongoStore) createTables(context.Context, []*table) error { return nil }
+func (s *mongoStore) reset(ctx context.Context, tbl string) error {
+	return s.saveState(ctx, tbl, false, nil, 0)
+}
+
+// createTables notes each table's fields and, for a table an earlier run
+// copied with fewer, resets its checkpoint and sets t.recopy.
+func (s *mongoStore) createTables(ctx context.Context, tables []*table) error {
+	for _, t := range tables {
+		var names []string
+		for _, c := range t.cols {
+			names = append(names, c.out())
+		}
+		s.fields[t.name] = names
+		if !t.grow {
+			continue
+		}
+		var cp struct {
+			Fields []string `bson:"fields"`
+		}
+		err := s.db.Collection(StateTable).FindOne(ctx, bson.D{{Key: "_id", Value: checkpointID(s.job, t.name)}}).Decode(&cp)
+		if err != nil && !errors.Is(err, mongo.ErrNoDocuments) {
+			return err
+		}
+		if cp.Fields != nil && slices.ContainsFunc(names, func(n string) bool { return !slices.Contains(cp.Fields, n) }) {
+			if err := s.reset(ctx, t.name); err != nil {
+				return err
+			}
+			t.recopy = true
+		}
+	}
+	return nil
+}
 
 func (s *mongoStore) pageSize(*table) int { return s.batch }
 
@@ -285,6 +321,9 @@ func (s *mongoStore) saveState(ctx context.Context, tbl string, done bool, key a
 	doc := bson.D{
 		{Key: "job", Value: s.job}, {Key: "tbl", Value: tbl}, {Key: "done", Value: done},
 		{Key: "last_key", Value: key}, {Key: "row_count", Value: rows}, {Key: "updated_at", Value: time.Now().UTC()},
+	}
+	if f, ok := s.fields[tbl]; ok {
+		doc = append(doc, bson.E{Key: "fields", Value: f})
 	}
 	_, err := s.db.Collection(StateTable).ReplaceOne(ctx, bson.D{{Key: "_id", Value: checkpointID(s.job, tbl)}}, doc, options.Replace().SetUpsert(true))
 	return err

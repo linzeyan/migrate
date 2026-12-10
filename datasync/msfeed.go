@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -74,6 +75,20 @@ func (f *msFeed) enable(ctx context.Context, copied func(*table) bool) error {
 			}
 			if inst == "" {
 				return lostCapture(t)
+			}
+			captured, err := queryStrings(ctx, f.src.conn, `SELECT cc.column_name FROM cdc.captured_columns cc
+				JOIN cdc.change_tables ct ON ct.object_id = cc.object_id WHERE ct.capture_instance = @p1`, inst)
+			if err != nil {
+				return err
+			}
+			var added []string
+			for _, c := range t.sourceCols() {
+				if !slices.Contains(captured, c.name) {
+					added = append(added, c.name)
+				}
+			}
+			if len(added) > 0 {
+				return gainedUncaptured(t.name, added)
 			}
 		}
 		inst, err := f.capture(ctx, t.name)
@@ -290,7 +305,16 @@ func (f *msFeed) checkDDL(ctx context.Context, from, to []byte) error {
 	if n == 0 {
 		return nil
 	}
-	return reshaped(ctx, f.src, f.cross, f.tables, abbrev(stmt.String))
+	err := reshaped(ctx, f.src, f.cross, f.tables, abbrev(stmt.String))
+	if grew, ok := err.(*schemaChange); ok {
+		return gainedUncaptured(grew.table, grew.added)
+	}
+	return err
+}
+
+func gainedUncaptured(table string, added []string) error {
+	return fmt.Errorf("%s gained columns %s on the source, and change data capture does not capture columns added after it was enabled; "+
+		"run sync drop with --source for this job and sync again", table, strings.Join(added, ", "))
 }
 
 // changes adds the keys of t's rows that changed in (from, to].

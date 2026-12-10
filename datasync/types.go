@@ -68,6 +68,10 @@ type table struct {
 	targetWhere string
 	targetAdd   []targetExpr
 	onDelete    string
+	// grow is set when the job copied the table before: columns the target
+	// lacks are the source's new columns, added instead of refused. recopy
+	// is set by the store that added them: the rows copied before lack them.
+	grow, recopy bool
 }
 
 // targetExpr is a column the target computes when a row is written.

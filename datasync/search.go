@@ -175,6 +175,10 @@ func (s *searchStore) ensureIndex(ctx context.Context, name string, props map[st
 	return nil
 }
 
+func (s *searchStore) reset(ctx context.Context, tbl string) error {
+	return s.saveState(ctx, tbl, false, nil, 0)
+}
+
 func (s *searchStore) createTables(ctx context.Context, tables []*table) error {
 	for _, t := range tables {
 		props := map[string]any{}
@@ -184,6 +188,52 @@ func (s *searchStore) createTables(ctx context.Context, tables []*table) error {
 		if err := s.ensureIndex(ctx, t.out(), props); err != nil {
 			return err
 		}
+		if t.grow {
+			if err := s.addFields(ctx, t, props); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// addFields maps the fields of props that t's index does not have yet: the
+// columns the table gained on the source. The rows copied before lack them,
+// so the table's checkpoint is reset first and t.recopy set.
+func (s *searchStore) addFields(ctx context.Context, t *table, props map[string]any) error {
+	index := t.out()
+	path := "/" + url.PathEscape(index) + "/_mapping"
+	_, out, err := s.do(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return err
+	}
+	var m map[string]struct {
+		Mappings struct {
+			Properties map[string]json.RawMessage `json:"properties"`
+		} `json:"mappings"`
+	}
+	if err := json.Unmarshal(out, &m); err != nil {
+		return err
+	}
+	missing := map[string]any{}
+	for name, p := range props {
+		if _, ok := m[index].Mappings.Properties[name]; !ok {
+			missing[name] = p
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	if err := s.reset(ctx, t.name); err != nil {
+		return err
+	}
+	t.recopy = true
+	body, err := json.Marshal(map[string]any{"properties": missing})
+	if err != nil {
+		return err
+	}
+	if _, _, err := s.do(ctx, http.MethodPut, path, body); err != nil {
+		return fmt.Errorf("map the new fields of %s: %w", index, err)
 	}
 	return nil
 }

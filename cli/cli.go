@@ -783,6 +783,8 @@ func runSync(ctx context.Context, g globals, rest []string, stdout io.Writer) er
 		TargetWhere: g.targetWhere, TargetAdd: g.targetAdd, OnDelete: g.onDel,
 		Progress: func(p datasync.Progress) {
 			switch {
+			case len(p.Added) > 0:
+				fmt.Fprintf(stdout, "%s: the source added columns %s; adding them to the target and copying the table again\n", p.Table, strings.Join(p.Added, ", "))
 			case p.Changes > 0:
 				fmt.Fprintf(stdout, "%s: applied %d changed rows\n", p.Table, p.Changes)
 			case p.Skipped:

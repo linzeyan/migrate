@@ -344,8 +344,15 @@ func (f *binlogFeed) read(ctx context.Context, from, until string, batch int, ap
 			if bt == nil || string(e.Table.Schema) != f.db {
 				break
 			}
-			if int(e.ColumnCount) != len(bt.t.sourceCols()) {
-				return fmt.Errorf("%s now has %d columns on the source, not %d; copy it again", bt.t.name, e.ColumnCount, len(bt.t.sourceCols()))
+			if n := int(e.ColumnCount); n != len(bt.t.sourceCols()) {
+				// A row from before columns were added, read again after a
+				// restart, has fewer; its key is where it was.
+				if err := reshaped(ctx, f.src, f.cross, []*table{bt.t}, "its definition changed"); err != nil {
+					return err
+				}
+				if n > len(bt.t.sourceCols()) || slices.Max(bt.keyIdx) >= n {
+					return fmt.Errorf("%s now has %d columns on the source, not %d; copy it again", bt.t.name, e.ColumnCount, len(bt.t.sourceCols()))
+				}
 			}
 			for _, row := range e.Rows {
 				key := make([]any, len(bt.keyIdx))

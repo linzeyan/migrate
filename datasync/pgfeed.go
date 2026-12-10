@@ -254,15 +254,17 @@ func (f *pgFeed) read(ctx context.Context, from, until string, batch int, apply 
 			for _, c := range m.Columns {
 				names = append(names, c.Name)
 			}
-			same := len(names) == len(t.sourceCols())
-			for j := 0; same && j < len(names); j++ {
-				same = names[j] == t.sourceCols()[j].name
-			}
-			if !same {
-				return fmt.Errorf("%s changed on the source (columns are now %s); copy it again", t.name, strings.Join(names, ", "))
+			prefix := len(names) <= len(t.sourceCols())
+			for j := 0; prefix && j < len(names); j++ {
+				prefix = names[j] == t.sourceCols()[j].name
 			}
 			if err := reshaped(ctx, f.src, f.cross, []*table{t}, "its definition changed"); err != nil {
 				return err
+			}
+			// A relation with fewer columns is from before columns were
+			// added, read again after a restart.
+			if !prefix || slices.ContainsFunc(t.key, func(k *column) bool { return slices.Index(t.sourceCols(), k) >= len(names) }) {
+				return fmt.Errorf("%s changed on the source (columns are now %s); copy it again", t.name, strings.Join(names, ", "))
 			}
 			rel := &pgRelation{t: t}
 			for _, k := range t.key {

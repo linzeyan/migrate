@@ -19,6 +19,8 @@ type store interface {
 	states(ctx context.Context) (map[string]state, error)
 	// forget removes the job's checkpoints.
 	forget(ctx context.Context) error
+	// reset makes the checkpoint of table tbl say nothing is copied yet.
+	reset(ctx context.Context, tbl string) error
 	// prepare names the tables for the target, checks that every value will
 	// fit before anything is written, and makes room for checkpoints.
 	prepare(ctx context.Context, src *endpoint, opts Options, tables []*table) error
@@ -84,7 +86,7 @@ func (s *sqlStore) prepare(ctx context.Context, src *endpoint, opts Options, tab
 	if len(problems) > 0 {
 		return fmt.Errorf("cannot copy:\n  %s", strings.Join(problems, "\n  "))
 	}
-	return ensureTable(ctx, s.dst, "", stateTable, nil, s.fold)
+	return ensureTable(ctx, s.dst, "", stateTable, nil, s.fold, nil)
 }
 
 func (s *sqlStore) states(ctx context.Context) (map[string]state, error) {
@@ -102,13 +104,17 @@ func (s *sqlStore) forget(ctx context.Context) error {
 	return err
 }
 
+func (s *sqlStore) reset(ctx context.Context, tbl string) error {
+	return inTx(ctx, s.dst, func(tx *sql.Tx) error { return saveState(ctx, tx, s.dst, s.job, tbl, false, nil, 0) })
+}
+
 func (s *sqlStore) createTables(ctx context.Context, tables []*table) error {
 	existing, err := inspect(ctx, s.dst.conn, s.dst.family, true)
 	if err != nil {
 		return fmt.Errorf("target: %w", err)
 	}
 	for _, t := range tables {
-		if err := ensureTable(ctx, s.dst, s.src, t, existing, s.fold); err != nil {
+		if err := ensureTable(ctx, s.dst, s.src, t, existing, s.fold, func() error { return s.reset(ctx, t.name) }); err != nil {
 			return err
 		}
 	}
