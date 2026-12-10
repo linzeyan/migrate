@@ -20,7 +20,7 @@ import (
 	"github.com/linzeyan/migrate/dburl"
 )
 
-// The perf tests are run by docs/scripts/perf.sh inside a container with a
+// The perf tests are run by scripts/perf.sh inside a container with a
 // fixed CPU set and memory limit; they read their endpoints from PERF_*.
 
 func perfEnv(t *testing.T, name string) string {

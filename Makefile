@@ -11,7 +11,7 @@ RUN       := mise exec --
 PLATFORMS := darwin/arm64 darwin/amd64 linux/amd64 linux/arm64 windows/amd64 windows/arm64
 
 .DEFAULT_GOAL := help
-.PHONY: help setup build test cover fuzz lint fmt check clean release
+.PHONY: help setup build test cover fuzz perf lint fmt check clean release
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) \
@@ -38,6 +38,13 @@ cover: ## Fail when the coverage make test measured is under COVER_MIN percent
 
 fuzz: ## Run every fuzz target for FUZZTIME each (default 30s)
 	scripts/fuzz.sh
+
+PERF_ROWS    ?= 1000000
+PERF_FOLLOW  ?= 300
+PERF_ENGINES ?=
+
+perf: ## Measure sync on a fixed CPU and memory spec into build/perf; needs docker with 4 CPUs
+	scripts/perf.sh $(OUT)/perf $(PERF_ROWS) $(PERF_FOLLOW) $(PERF_ENGINES)
 
 # The last line lets .githooks/pre-push skip a tree that already passed.
 lint: ## Format and lint checks (run here and in pre-push, not in CI)
