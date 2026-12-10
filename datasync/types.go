@@ -63,6 +63,16 @@ type table struct {
 	// some of them or columns Options.Add computes.
 	source []*column
 	where  string
+	// targetWhere, targetAdd and onDelete are Options.TargetWhere,
+	// TargetAdd and OnDelete for this table.
+	targetWhere string
+	targetAdd   []targetExpr
+	onDelete    string
+}
+
+// targetExpr is a column the target computes when a row is written.
+type targetExpr struct {
+	name, typ, expr string
 }
 
 // sourceCols is every column of the source table, in its order.

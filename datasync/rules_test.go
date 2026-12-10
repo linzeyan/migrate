@@ -132,3 +132,70 @@ func TestRulesIntoDocumentStores(t *testing.T) {
 		}
 	})
 }
+
+// The target's own rules: a row the target has locked is not overwritten,
+// a column the target computes from the written row follows it, and a row
+// deleted on the source is marked instead of deleted.
+func TestSyncAppliesTargetRules(t *testing.T) {
+	eachFollower(t, func(t *testing.T, src, dst testdb.Target) {
+		createOrders(t, src)
+		exec(t, dst, `CREATE TABLE orders (id int NOT NULL PRIMARY KEY, status varchar(20), qty int, price int, note varchar(50),
+			locked int DEFAULT 0, flag int, deleted int)`)
+		opts := Options{
+			Source: src.DB, SourceDialect: src.Dialect, SourceURL: src.URL, Target: dst.DB, TargetDialect: dst.Dialect, Once: true,
+			TargetWhere: map[string]string{"orders": "locked = 0"},
+			TargetAdd:   map[string]Computed{"orders.flag": {Expr: "CASE WHEN status = 'locked' THEN 1 ELSE 0 END"}},
+			OnDelete:    map[string]string{"orders": "deleted = 1"},
+		}
+		if err := Sync(context.Background(), opts); err != nil {
+			t.Fatal(err)
+		}
+		exec(t, dst, `UPDATE orders SET locked = 1 WHERE id = 3`)
+		exec(t, src, `UPDATE orders SET status = 'locked' WHERE id = 1`, `DELETE FROM orders WHERE id = 2`,
+			`UPDATE orders SET qty = 99 WHERE id = 3`, `INSERT INTO orders VALUES (4, 'locked', 1, 7, 'd')`)
+		if err := Sync(context.Background(), opts); err != nil {
+			t.Fatal(err)
+		}
+		_, rows := readTable(t, dst, "orders")
+		var got []string
+		for _, r := range rows {
+			got = append(got, fmt.Sprintf("%v:%v:%v:%v:%v", r["id"], r["status"], r["qty"], r["flag"], r["deleted"]))
+		}
+		slices.Sort(got)
+		want := []string{"1:locked:2:1:<nil>", "2:draft:1:0:1", "3:open:3:0:<nil>", "4:locked:1:1:<nil>"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("target rows %v, want %v", got, want)
+		}
+	})
+}
+
+// A document store keeps rows deleted on the source with --on-delete keep,
+// and refuses the rules only SQL can run.
+func TestDocumentStoresKeepDeletedRows(t *testing.T) {
+	eachDocTarget(t, func(t *testing.T, dst docTarget) {
+		src := testdb.Open(t, "sqlite")
+		createOrders(t, src)
+		opts := Options{Source: src.DB, SourceDialect: src.Dialect, SourceURL: src.URL, TargetURL: dst.url, Once: true,
+			TargetWhere: map[string]string{"orders": "locked = 0"}}
+		if err := Sync(context.Background(), opts); err == nil || !strings.Contains(err.Error(), "need a SQL target") {
+			t.Fatalf("--target-where on a document store: %v", err)
+		}
+		opts.TargetWhere, opts.OnDelete = nil, map[string]string{"orders": "keep"}
+		if err := Sync(context.Background(), opts); err != nil {
+			t.Fatal(err)
+		}
+		exec(t, src, `DELETE FROM orders WHERE id = 2`, `UPDATE orders SET qty = 5 WHERE id = 1`)
+		if err := Sync(context.Background(), opts); err != nil {
+			t.Fatal(err)
+		}
+		docs := dst.read(t, &table{name: "orders", cols: []*column{{name: "id", kind: kindInt32}, {name: "qty", kind: kindInt32}}})
+		var got []string
+		for _, d := range docs {
+			got = append(got, fmt.Sprintf("%v:%v", d["id"], d["qty"]))
+		}
+		slices.Sort(got)
+		if want := []string{"1:5", "2:1", "3:3"}; !slices.Equal(got, want) {
+			t.Fatalf("documents %v, want %v", got, want)
+		}
+	})
+}

@@ -117,6 +117,7 @@ func (s *searchStore) prepare(ctx context.Context, src *endpoint, opts Options, 
 		s.keys[t] = keyIndexes(t)
 	}
 	problems := docNameProblems(tables, func(n string) string { return n }, indexNameProblem, s.fieldNameProblem)
+	problems = append(problems, docRuleProblems(tables)...)
 	var more []string
 	s.types, more = docTypes(tables, opts.Types, func(typ string) error {
 		if !searchType.MatchString(typ) {
@@ -422,7 +423,7 @@ func (s *searchStore) writePage(ctx context.Context, t *table, page []any, st st
 
 func (s *searchStore) writeChanges(ctx context.Context, work []tableChanges, pos string, total int64) error {
 	for _, wk := range work {
-		if !wk.empty {
+		if !wk.empty || wk.t.onDelete == "keep" {
 			continue
 		}
 		path := "/" + url.PathEscape(wk.t.out())
@@ -435,6 +436,9 @@ func (s *searchStore) writeChanges(ctx context.Context, work []tableChanges, pos
 	}
 	b := &bulk{s: s}
 	for _, wk := range work {
+		if wk.t.onDelete == "keep" {
+			wk.gone = nil
+		}
 		for _, key := range wk.gone {
 			id, err := s.docID(wk.t, key)
 			if err != nil {

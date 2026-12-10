@@ -58,6 +58,22 @@ names = "keep"                                # or "convention"
 "orders.region" = { type = "varchar(10)", expr = "'eu'" }
 "order_items.amount" = { type = "decimal(12,2)", expr = "price * quantity" }
 
+# The target's own rules, in the target's SQL (SQL targets only).
+# --target-where: overwrite or delete a target row only when it matches
+[sync.default.target_where]
+"orders" = "locked = false"
+
+# --target-add: computed by the target each time a row is written; type is
+# needed only when sync creates the table
+[sync.default.target_add]
+"orders.is_locked" = { type = "boolean", expr = "status = 'locked'" }
+"orders.synced_at" = { type = "timestamptz", expr = "now()" }
+
+# --on-delete: keep rows deleted on the source, or mark them
+[sync.default.on_delete]
+"orders" = "deleted_at = now()"
+"users" = "keep"
+
 # migrate sync --job reports --once, for example from cron
 [sync.reports]
 source = "sqlserver://reader:${MSSQL_PASSWORD}@mssql.internal:1433?database=erp"

@@ -60,7 +60,8 @@ func (s *mongoStore) prepare(_ context.Context, _ *endpoint, opts Options, table
 	for _, t := range tables {
 		s.keys[t] = keyIndexes(t)
 	}
-	problems := docNameProblems(tables, func(n string) string { return n }, func(n string) string {
+	problems := docRuleProblems(tables)
+	problems = append(problems, docNameProblems(tables, func(n string) string { return n }, func(n string) string {
 		if strings.ContainsAny(n, "$\x00") || strings.HasPrefix(n, "system.") {
 			return fmt.Sprintf("%q is not a valid collection name; rename the table or pick it with --names", n)
 		}
@@ -73,7 +74,7 @@ func (s *mongoStore) prepare(_ context.Context, _ *endpoint, opts Options, table
 			return fmt.Sprintf("MongoDB field names cannot start with $ or hold a dot: %q; rename the column or use --names convention", n)
 		}
 		return ""
-	})
+	})...)
 	var more []string
 	s.types, more = docTypes(tables, opts.Types, func(typ string) error {
 		if typ != "string" {
@@ -253,6 +254,9 @@ func (s *mongoStore) writePage(ctx context.Context, t *table, page []any, st sta
 
 func (s *mongoStore) writeChanges(ctx context.Context, work []tableChanges, pos string, total int64) error {
 	for _, wk := range work {
+		if wk.t.onDelete == "keep" {
+			wk.empty, wk.gone = false, nil
+		}
 		if wk.empty {
 			if _, err := s.db.Collection(wk.t.out()).DeleteMany(ctx, bson.D{}); err != nil {
 				return fmt.Errorf("%s: %w", wk.t.name, err)

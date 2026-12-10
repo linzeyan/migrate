@@ -152,3 +152,18 @@ func rowKey(idx []int, page []any, at int) []any {
 	}
 	return key
 }
+
+// docRuleProblems lists the rules of tables a document store cannot run:
+// they are written in SQL.
+func docRuleProblems(tables []*table) []string {
+	var problems []string
+	for _, t := range tables {
+		if t.targetWhere != "" || len(t.targetAdd) > 0 {
+			problems = append(problems, t.name+": --target-where and --target-add need a SQL target")
+		}
+		if t.onDelete != "" && t.onDelete != "keep" {
+			problems = append(problems, t.name+": --on-delete can only be keep on a document store")
+		}
+	}
+	return problems
+}

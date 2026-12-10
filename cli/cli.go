@@ -112,6 +112,18 @@ Commands:
                                     add column C to table T, computed by the
                                     source: TYPE and EXPR in the source's SQL,
                                     e.g. --add "orders.region:varchar(10)='eu'"
+                    --target-where T=COND
+                                    overwrite or delete a row of table T on a SQL
+                                    target only when the target's row matches
+                                    COND, in the target's SQL; new rows are
+                                    always written
+                    --target-add T.C[:TYPE]=EXPR
+                                    set column C of table T on a SQL target to
+                                    EXPR, in the target's SQL, each time a row
+                                    is written; TYPE creates the column
+                    --on-delete T=keep|ASSIGNMENTS
+                                    what a row deleted on the source does: keep
+                                    leaves it; "deleted_at = now()" marks it
                     --once          stop once the target has caught up
                     --copy-only     copy the tables and exit, without reading
                                     the source's changes
@@ -179,8 +191,9 @@ type globals struct {
 	once, copyOnly       bool
 	types                map[string]string
 	rename, where        map[string]string
+	targetWhere, onDel   map[string]string
 	columns              map[string][]string
-	add                  map[string]datasync.Computed
+	add, targetAdd       map[string]datasync.Computed
 }
 
 func run(ctx context.Context, opts Options, args []string, stdout io.Writer) error {
@@ -236,6 +249,28 @@ func run(ctx context.Context, opts Options, args []string, stdout io.Writer) err
 			return nil
 		})
 		g.rename, g.where, g.columns, g.add = map[string]string{}, map[string]string{}, map[string][]string{}, map[string]datasync.Computed{}
+		g.targetWhere, g.onDel, g.targetAdd = map[string]string{}, map[string]string{}, map[string]datasync.Computed{}
+		tableRule := func(name string, dst map[string]string) {
+			fset.Func(name, "", func(s string) error {
+				tbl, v, ok := strings.Cut(s, "=")
+				if !ok || tbl == "" || v == "" {
+					return fmt.Errorf("--%s wants table=VALUE, got %q", name, s)
+				}
+				dst[tbl] = v
+				return nil
+			})
+		}
+		tableRule("target-where", g.targetWhere)
+		tableRule("on-delete", g.onDel)
+		fset.Func("target-add", "", func(s string) error {
+			head, expr, ok := strings.Cut(s, "=")
+			col, typ, _ := strings.Cut(head, ":")
+			if !ok || !strings.Contains(col, ".") || expr == "" {
+				return fmt.Errorf("--target-add wants table.column[:TYPE]=EXPRESSION, got %q", s)
+			}
+			g.targetAdd[col] = datasync.Computed{Type: typ, Expr: expr}
+			return nil
+		})
 		fset.Func("rename", "", func(s string) error {
 			from, to, ok := strings.Cut(s, "=")
 			if !ok || from == "" || to == "" {
@@ -745,6 +780,7 @@ func runSync(ctx context.Context, g globals, rest []string, stdout io.Writer) er
 		Target: target.Target, TargetDialect: target.TargetDialect, TargetURL: target.TargetURL,
 		Tables: splitList(g.tables), Job: g.job, Batch: g.batch, Names: names, Types: g.types, Once: g.once,
 		Rename: g.rename, Columns: g.columns, Where: g.where, Add: g.add,
+		TargetWhere: g.targetWhere, TargetAdd: g.targetAdd, OnDelete: g.onDel,
 		Progress: func(p datasync.Progress) {
 			switch {
 			case p.Changes > 0:
@@ -844,12 +880,19 @@ func applyConfig(g *globals, set map[string]bool, path, env string) error {
 	fill(g.rename, s.Rename)
 	fill(g.where, s.Where)
 	fill(g.columns, s.Columns)
-	add := map[string]datasync.Computed{}
-	for col, a := range s.Add {
-		add[col] = datasync.Computed(a)
-	}
-	fill(g.add, add)
+	fill(g.targetWhere, s.TargetWhere)
+	fill(g.onDel, s.OnDelete)
+	fill(g.add, computedColumns(s.Add))
+	fill(g.targetAdd, computedColumns(s.TargetAdd))
 	return nil
+}
+
+func computedColumns(m map[string]computed) map[string]datasync.Computed {
+	out := map[string]datasync.Computed{}
+	for col, c := range m {
+		out[col] = datasync.Computed(c)
+	}
+	return out
 }
 
 // fill copies the file's entries a flag did not give.

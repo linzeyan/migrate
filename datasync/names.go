@@ -219,6 +219,13 @@ func checkNames(family string, fold folding, tables []*table) []string {
 			}
 			cols[k] = c.name
 		}
+		for _, x := range t.targetAdd {
+			tooLong("column name", x.name)
+			if prev, ok := cols[fold.columns(x.name)]; ok {
+				problems = append(problems, fmt.Sprintf("%s: --target-add %s would be the same column as %s on the target", t.name, x.name, prev))
+			}
+			cols[fold.columns(x.name)] = x.name
+		}
 	}
 	return problems
 }

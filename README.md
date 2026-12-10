@@ -356,10 +356,33 @@ migrate sync … --columns users=id,fname,email \
   `TYPE` and `EXPR` are in the source's SQL; on the target the column gets
   the type sync would choose for a source column of that type.
 
+The target can have rules of its own, in its SQL, on a SQL target:
+
+```sh
+migrate sync … --target-where "orders=locked = 0" \
+  --target-add "orders.flag:int=CASE WHEN status = 'locked' THEN 1 ELSE 0 END" \
+  --target-add "orders.synced_at:timestamp=CURRENT_TIMESTAMP" \
+  --on-delete "orders=deleted_at = CURRENT_TIMESTAMP"
+```
+
+- `--target-where T=COND` overwrites or deletes a row of the target only when
+  the target's row matches `COND`, so rows edited or locked on the target
+  stay as they are. Rows the target does not have yet are always written.
+- `--target-add T.C[:TYPE]=EXPR` sets column `C` to `EXPR` each time a row is
+  written. `EXPR` sees the row as just written, so it can use the copied
+  columns. `TYPE` is needed only when sync creates the table. With
+  `--target-where`, a new row that does not match `COND` is written without
+  it.
+- `--on-delete T=keep` keeps the rows deleted on the source;
+  `--on-delete "T=deleted_at = now()"` marks them instead. A `TRUNCATE` on
+  the source does the same to every row. Only `keep` works on
+  Elasticsearch, OpenSearch and MongoDB.
+
 `COND` and `EXPR` run on the source as written. Before anything is copied,
 each rule is checked and the source runs each table's query once, so a typo
 stops the copy with every problem listed. In `migrate.toml` they are the
-`[sync.JOB.rename]`, `.columns`, `.where` and `.add` tables (see
+`[sync.JOB.rename]`, `.columns`, `.where`, `.add`, `.target_where`,
+`.target_add` and `.on_delete` tables (see
 [examples/migrate.toml](examples/migrate.toml)).
 
 To get a different type than sync would choose, name it in the target's SQL:

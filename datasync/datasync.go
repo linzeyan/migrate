@@ -90,6 +90,25 @@ type Options struct {
 	// column's target name; the source computes each for every row it
 	// reads.
 	Add map[string]Computed
+	// TargetWhere lets a source row overwrite or delete the target's row
+	// only when the target's row matches a condition, keyed by source table
+	// and written in the target's SQL over the target's columns: {"orders":
+	// "locked = 0"}. Rows the target does not have yet are always written.
+	// SQL targets only.
+	TargetWhere map[string]string
+	// TargetAdd gives target columns a value the target computes each time
+	// a row is written, keyed by "table.column" with the column's target
+	// name; Expr is in the target's SQL and may use the row's columns as
+	// just written, such as now() or CASE WHEN status = 'locked' THEN 1
+	// END. Type, in the target's SQL, is needed when sync creates the
+	// table. SQL targets only.
+	TargetAdd map[string]Computed
+	// OnDelete says what a row deleted on the source does on the target,
+	// keyed by source table: "keep" leaves it, and assignments in the
+	// target's SQL, such as "deleted_at = now()", mark it instead. The
+	// default deletes it. A TRUNCATE on the source does the same to every
+	// row. Only "keep" works on Elasticsearch, OpenSearch and MongoDB.
+	OnDelete map[string]string
 	// Progress, when set, is called after every committed page, once for
 	// each table that was already complete, and, in Sync, for every table
 	// a committed batch of changes touched.
@@ -394,6 +413,31 @@ func applyRules(ctx context.Context, src *endpoint, tables []*table, opts Option
 		c.name, c.to, c.expr, c.added, c.nullable = cn, cn, "("+add.Expr+")", true, true
 		t.source, t.cols = t.sourceCols(), append(slices.Clone(t.cols), c)
 	}
+	for tn, cond := range opts.TargetWhere {
+		if t, _ := find("--target-where", tn); t != nil {
+			t.targetWhere = cond
+		}
+	}
+	for tn, action := range opts.OnDelete {
+		if t, _ := find("--on-delete", tn); t != nil {
+			t.onDelete = strings.TrimSpace(action)
+			if t.onDelete == "" || t.onDelete == "delete" {
+				t.onDelete = ""
+			}
+		}
+	}
+	for _, spec := range slices.Sorted(maps.Keys(opts.TargetAdd)) {
+		add := opts.TargetAdd[spec]
+		t, cn := find("--target-add", spec)
+		if t == nil {
+			continue
+		}
+		if cn == "" || add.Expr == "" {
+			problems = append(problems, fmt.Sprintf("--target-add %s: needs table.column and an expression", spec))
+			continue
+		}
+		t.targetAdd = append(t.targetAdd, targetExpr{name: cn, typ: add.Type, expr: add.Expr})
+	}
 	for spec := range opts.Rename {
 		t, cn := find("--rename", spec)
 		if t != nil && cn != "" && slices.IndexFunc(t.cols, func(c *column) bool { return c.name == cn && !c.added }) < 0 {
@@ -453,9 +497,16 @@ func ensureTable(ctx context.Context, dst *endpoint, srcFamily string, t *table,
 		}
 	} else if i := slices.IndexFunc(existing, func(e *table) bool { return fold.tables(e.name) == fold.tables(t.out()) }); i >= 0 {
 		var missing []string
+		names := make([]string, 0, len(t.cols)+len(t.targetAdd))
 		for _, c := range t.cols {
-			if !slices.ContainsFunc(existing[i].cols, func(e *column) bool { return fold.columns(e.name) == fold.columns(c.out()) }) {
-				missing = append(missing, c.out())
+			names = append(names, c.out())
+		}
+		for _, x := range t.targetAdd {
+			names = append(names, x.name)
+		}
+		for _, n := range names {
+			if !slices.ContainsFunc(existing[i].cols, func(e *column) bool { return fold.columns(e.name) == fold.columns(n) }) {
+				missing = append(missing, n)
 			}
 		}
 		if len(missing) > 0 {
@@ -707,16 +758,65 @@ func (w *writer) upsert(ctx context.Context, tx *sql.Tx, page []any) error {
 		if n < w.limit {
 			stmt = upsertSQL(w.dst.family, w.t, n, w.types)
 		}
+		if w.dst.family == "mysql" && w.t.targetWhere != "" {
+			if _, err := tx.ExecContext(ctx, mysqlCondUpdate(w.t, n), args...); err != nil {
+				return err
+			}
+		}
 		if _, err := tx.ExecContext(ctx, stmt, args...); err != nil {
 			return err
+		}
+		if len(w.t.targetAdd) > 0 {
+			idx := keyIndexes(w.t)
+			keys := make([][]any, n)
+			for r := range n {
+				keys[r] = rowKey(idx, page, r*per)
+			}
+			sets := make([]string, len(w.t.targetAdd))
+			for i, x := range w.t.targetAdd {
+				sets[i] = quoteIdent(w.dst.family, x.name) + " = (" + x.expr + ")"
+			}
+			if err := w.byKeys(ctx, tx, keys, "UPDATE "+quoteIdent(w.dst.family, w.t.out())+" SET "+strings.Join(sets, ", ")); err != nil {
+				return fmt.Errorf("--target-add: %w", err)
+			}
 		}
 		page = page[n*per:]
 	}
 	return nil
 }
 
-// delete removes the rows with these canonical primary keys.
+// delete removes the rows with these canonical primary keys, or does what
+// Options.OnDelete says instead.
 func (w *writer) delete(ctx context.Context, tx *sql.Tx, keys [][]any) error {
+	switch w.t.onDelete {
+	case "":
+		return w.byKeys(ctx, tx, keys, "DELETE FROM "+quoteIdent(w.dst.family, w.t.out()))
+	case "keep":
+		return nil
+	}
+	return w.byKeys(ctx, tx, keys, "UPDATE "+quoteIdent(w.dst.family, w.t.out())+" SET "+w.t.onDelete)
+}
+
+// empty does to every row what delete does to some, for a TRUNCATE.
+func (w *writer) empty(ctx context.Context, tx *sql.Tx) error {
+	q := "DELETE FROM " + quoteIdent(w.dst.family, w.t.out())
+	switch w.t.onDelete {
+	case "keep":
+		return nil
+	case "":
+	default:
+		q = "UPDATE " + quoteIdent(w.dst.family, w.t.out()) + " SET " + w.t.onDelete
+	}
+	if w.t.targetWhere != "" {
+		q += " WHERE (" + w.t.targetWhere + ")"
+	}
+	_, err := tx.ExecContext(ctx, q)
+	return err
+}
+
+// byKeys runs stmt, an UPDATE or DELETE, on the rows with these canonical
+// primary keys that match Options.TargetWhere.
+func (w *writer) byKeys(ctx context.Context, tx *sql.Tx, keys [][]any, stmt string) error {
 	idx := make([]int, len(w.t.key))
 	for i, k := range w.t.key {
 		idx[i] = slices.Index(w.t.cols, k)
@@ -743,7 +843,10 @@ func (w *writer) delete(ctx context.Context, tx *sql.Tx, keys [][]any) error {
 		if w.dst.family != "sqlserver" {
 			casts = nil
 		}
-		q := "DELETE FROM " + quoteIdent(w.dst.family, w.t.out()) + " WHERE " + keyMatch(w.dst.family, names, len(chunk), casts)
+		q := stmt + " WHERE (" + keyMatch(w.dst.family, names, len(chunk), casts) + ")"
+		if w.t.targetWhere != "" {
+			q += " AND (" + w.t.targetWhere + ")"
+		}
 		if _, err := tx.ExecContext(ctx, q, args...); err != nil {
 			return err
 		}

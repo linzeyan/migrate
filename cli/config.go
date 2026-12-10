@@ -37,6 +37,10 @@ type syncSettings struct {
 	Columns  map[string][]string `toml:"columns"`
 	Where    map[string]string   `toml:"where"`
 	Add      map[string]computed `toml:"add"`
+	// TargetWhere, TargetAdd and OnDelete are the rules the target runs.
+	TargetWhere map[string]string   `toml:"target_where"`
+	TargetAdd   map[string]computed `toml:"target_add"`
+	OnDelete    map[string]string   `toml:"on_delete"`
 }
 
 type computed struct {

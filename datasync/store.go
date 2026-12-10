@@ -144,7 +144,7 @@ func (s *sqlStore) writeChanges(ctx context.Context, work []tableChanges, pos st
 		for _, wk := range work {
 			w := s.writers[wk.t]
 			if wk.empty {
-				if _, err := tx.ExecContext(ctx, "DELETE FROM "+quoteIdent(s.dst.family, wk.t.out())); err != nil {
+				if err := w.empty(ctx, tx); err != nil {
 					return fmt.Errorf("%s: %w", wk.t.name, err)
 				}
 			}

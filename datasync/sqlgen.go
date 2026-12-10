@@ -162,6 +162,12 @@ func createTable(family, src string, t *table) (string, error) {
 		}
 		b.WriteString(",\n")
 	}
+	for _, x := range t.targetAdd {
+		if x.typ == "" {
+			return "", fmt.Errorf("%s.%s: --target-add needs a type, in the target's SQL, for sync to create %s", t.name, x.name, t.out())
+		}
+		b.WriteString("  " + quoteIdent(family, x.name) + " " + x.typ + ",\n")
+	}
 	b.WriteString("  PRIMARY KEY (")
 	for i, k := range t.key {
 		if i > 0 {
@@ -214,28 +220,44 @@ func upsertSQL(family string, t *table, rows int, types []string) string {
 		}
 	}
 
+	cond := t.targetWhere
 	switch family {
 	case "sqlserver":
+		// The values are named v1, v2, … so that a condition's bare column
+		// names can only mean the target's columns.
+		alias := func(i int) string { return fmt.Sprintf("s.[v%d]", i+1) }
+		as := make([]string, len(cols))
+		for i := range cols {
+			as[i] = fmt.Sprintf("[v%d]", i+1)
+		}
 		b.WriteString("MERGE INTO " + q(t.out()) + " AS d USING (VALUES ")
 		values(true)
-		b.WriteString(") AS s (" + strings.Join(cols, ", ") + ") ON ")
-		for i, k := range keys {
-			if i > 0 {
-				b.WriteString(" AND ")
+		b.WriteString(") AS s (" + strings.Join(as, ", ") + ") ON ")
+		n := 0
+		for i, c := range t.cols {
+			if t.isKey(c) {
+				if n > 0 {
+					b.WriteString(" AND ")
+				}
+				n++
+				b.WriteString("d." + q(c.out()) + " = " + alias(i))
 			}
-			b.WriteString("d." + k + " = s." + k)
 		}
-		for _, c := range t.cols {
+		for i, c := range t.cols {
 			if !t.isKey(c) {
-				sets = append(sets, "d."+q(c.out())+" = s."+q(c.out()))
+				sets = append(sets, "d."+q(c.out())+" = "+alias(i))
 			}
 		}
 		if len(sets) > 0 {
-			b.WriteString(" WHEN MATCHED THEN UPDATE SET " + strings.Join(sets, ", "))
+			b.WriteString(" WHEN MATCHED")
+			if cond != "" {
+				b.WriteString(" AND (" + cond + ")")
+			}
+			b.WriteString(" THEN UPDATE SET " + strings.Join(sets, ", "))
 		}
 		src := make([]string, len(cols))
-		for i, c := range cols {
-			src[i] = "s." + c
+		for i := range cols {
+			src[i] = alias(i)
 		}
 		b.WriteString(" WHEN NOT MATCHED THEN INSERT (" + strings.Join(cols, ", ") + ") VALUES (" + strings.Join(src, ", ") + ");")
 		return b.String()
@@ -243,7 +265,7 @@ func upsertSQL(family string, t *table, rows int, types []string) string {
 		b.WriteString("INSERT INTO " + q(t.out()) + " (" + strings.Join(cols, ", ") + ") VALUES ")
 		values(false)
 		for _, c := range t.cols {
-			if !t.isKey(c) {
+			if !t.isKey(c) && cond == "" {
 				sets = append(sets, q(c.out())+" = VALUES("+q(c.out())+")")
 			}
 		}
@@ -265,6 +287,57 @@ func upsertSQL(family string, t *table, rows int, types []string) string {
 		b.WriteString("NOTHING")
 	} else {
 		b.WriteString("UPDATE SET " + strings.Join(sets, ", "))
+		if cond != "" {
+			// The target's row and excluded have the same columns, so the
+			// condition runs in a subquery where its names mean only the
+			// target's row.
+			var match []string
+			for _, k := range keys {
+				match = append(match, "migrate_d."+k+" = "+q(t.out())+"."+k)
+			}
+			b.WriteString(" WHERE EXISTS (SELECT 1 FROM " + q(t.out()) + " AS migrate_d WHERE " + strings.Join(match, " AND ") + " AND (" + cond + "))")
+		}
 	}
+	return b.String()
+}
+
+// mysqlCondUpdate is, on MySQL with Options.TargetWhere, the statement run
+// before upsertSQL, which then only inserts the rows the target lacks: it
+// overwrites the target's rows that match the condition, with the same
+// arguments. ON DUPLICATE KEY UPDATE cannot test the old row once before
+// changing it.
+func mysqlCondUpdate(t *table, rows int) string {
+	q := func(s string) string { return quoteIdent("mysql", s) }
+	var b strings.Builder
+	b.WriteString("UPDATE " + q(t.out()) + " JOIN (")
+	for r := range rows {
+		if r > 0 {
+			b.WriteString(" UNION ALL ")
+		}
+		b.WriteString("SELECT ")
+		for i := range t.cols {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			b.WriteString("?")
+			if r == 0 {
+				fmt.Fprintf(&b, " AS v%d", i+1)
+			}
+		}
+	}
+	b.WriteString(") AS migrate_s ON ")
+	var on, sets []string
+	for i, c := range t.cols {
+		v := fmt.Sprintf("migrate_s.v%d", i+1)
+		if t.isKey(c) {
+			on = append(on, q(t.out())+"."+q(c.out())+" = "+v)
+		} else {
+			sets = append(sets, q(t.out())+"."+q(c.out())+" = "+v)
+		}
+	}
+	if len(sets) == 0 {
+		sets = append(sets, on[0])
+	}
+	b.WriteString(strings.Join(on, " AND ") + " SET " + strings.Join(sets, ", ") + " WHERE (" + t.targetWhere + ")")
 	return b.String()
 }
