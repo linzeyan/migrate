@@ -32,7 +32,8 @@ func (d mysql) lock(ctx context.Context, _ *sql.DB, conn *sql.Conn, table string
 	name := d.lockName(table)
 	for {
 		var got sql.NullInt64
-		if err := conn.QueryRowContext(ctx, `SELECT GET_LOCK(?, 10)`, name).Scan(&got); err != nil {
+		err := conn.QueryRowContext(ctx, `SELECT GET_LOCK(?, 10)`, name).Scan(&got)
+		if err != nil && (ctx.Err() != nil || !strings.Contains(err.Error(), "pessimistic lock retry limit reached")) {
 			return nil, fmt.Errorf("acquire lock: %w", err)
 		}
 		if got.Valid && got.Int64 == 1 {
