@@ -137,8 +137,9 @@ Commands:
   sync check      run every check sync runs before writing (URLs, tables,
                   rules, names, types, values that would not fit), and write
                   nothing
-  sync verify     compare the source with a SQL target row by row, with the
-                  job's rules; exits 1 and lists examples when they differ
+  sync verify     compare the source with the target row by row, or with
+                  its documents, with the job's rules; exits 1 and lists
+                  examples when they differ
   sync drop       forget a job's checkpoint so the next sync starts over;
                   with --source, also remove the slot, capture or triggers
                   sync added there

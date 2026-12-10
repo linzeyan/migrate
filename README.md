@@ -307,9 +307,10 @@ job default
 `migrate sync check` runs every check a sync runs before it writes — the
 tables, the rules, the target's names and types, and every source value a
 `--type` could change — and writes nothing. `migrate sync verify` compares
-the source with a SQL target row by row by primary key, with the same rules,
-and lists rows missing, different or extra on the target (exit status 1 when
-any table differs):
+the source with the target row by row by primary key — or with each row's
+document in Elasticsearch, OpenSearch and MongoDB — with the same rules, and
+lists rows missing, different or extra on the target (exit status 1 when any
+table differs):
 
 ```text
 orders: 845210 rows match

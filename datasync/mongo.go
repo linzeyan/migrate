@@ -303,27 +303,127 @@ func (s *mongoStore) docID(t *table, key []any) (any, error) {
 }
 
 func (s *mongoStore) rowModels(t *table, page []any, models []mongo.WriteModel) ([]mongo.WriteModel, error) {
-	per := len(t.cols)
-	for at := 0; at < len(page); at += per {
-		id, err := s.docID(t, rowKey(s.keys[t], page, at))
+	for at := 0; at < len(page); at += len(t.cols) {
+		id, doc, err := s.doc(t, page, at)
 		if err != nil {
 			return nil, err
-		}
-		doc := make(bson.D, 0, per+1)
-		doc = append(doc, bson.E{Key: "_id", Value: id})
-		for i, c := range t.cols {
-			if page[at+i] == nil {
-				continue
-			}
-			v, err := s.value(t, c, page[at+i])
-			if err != nil {
-				return nil, err
-			}
-			doc = append(doc, bson.E{Key: c.out(), Value: v})
 		}
 		models = append(models, mongo.NewReplaceOneModel().SetFilter(bson.D{{Key: "_id", Value: id}}).SetReplacement(doc).SetUpsert(true))
 	}
 	return models, nil
+}
+
+// doc is the _id and the document for the row starting at page[at].
+func (s *mongoStore) doc(t *table, page []any, at int) (any, bson.D, error) {
+	id, err := s.docID(t, rowKey(s.keys[t], page, at))
+	if err != nil {
+		return nil, nil, err
+	}
+	doc := make(bson.D, 0, len(t.cols)+1)
+	doc = append(doc, bson.E{Key: "_id", Value: id})
+	for i, c := range t.cols {
+		if page[at+i] == nil {
+			continue
+		}
+		v, err := s.value(t, c, page[at+i])
+		if err != nil {
+			return nil, nil, err
+		}
+		doc = append(doc, bson.E{Key: c.out(), Value: v})
+	}
+	return id, doc, nil
+}
+
+func (s *mongoStore) count(ctx context.Context, t *table) (int64, bool, error) {
+	names, err := s.db.ListCollectionNames(ctx, bson.D{{Key: "name", Value: t.out()}})
+	if err != nil || len(names) == 0 {
+		return 0, false, err
+	}
+	n, err := s.db.Collection(t.out()).CountDocuments(ctx, bson.D{})
+	return n, true, err
+}
+
+func (s *mongoStore) compare(ctx context.Context, t *table, page []any) ([]rowDiff, error) {
+	per := len(t.cols)
+	var ids bson.A
+	var docs []bson.D
+	for at := 0; at < len(page); at += per {
+		id, doc, err := s.doc(t, page, at)
+		if err != nil {
+			return nil, err
+		}
+		ids, docs = append(ids, id), append(docs, doc)
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	cur, err := s.db.Collection(t.out()).Find(ctx, bson.D{{Key: "_id", Value: bson.D{{Key: "$in", Value: ids}}}})
+	if err != nil {
+		return nil, err
+	}
+	var found []bson.Raw
+	if err := cur.All(ctx, &found); err != nil {
+		return nil, err
+	}
+	got := map[string]bson.Raw{}
+	for _, d := range found {
+		got[rawText(d.Lookup("_id"))] = d
+	}
+	var diffs []rowDiff
+	for row, doc := range docs {
+		want, err := bsonValue(doc[0].Value)
+		if err != nil {
+			return nil, err
+		}
+		g, ok := got[rawText(want)]
+		if !ok {
+			diffs = append(diffs, rowDiff{row: row})
+			continue
+		}
+		fields := map[string]any{}
+		for _, e := range doc[1:] {
+			fields[e.Key] = e.Value
+		}
+		for _, c := range t.cols {
+			x, inW := fields[c.out()]
+			y, err := g.LookupErr(c.out())
+			inG := err == nil
+			var w bson.RawValue
+			if inW {
+				if w, err = bsonValue(x); err != nil {
+					return nil, err
+				}
+			}
+			if inW != inG || inW && rawText(w) != rawText(y) {
+				diffs = append(diffs, rowDiff{row: row, what: fmt.Sprintf("%s: source %s, target %s", c.out(), bsonText(w, inW), bsonText(y, inG))})
+				break
+			}
+		}
+	}
+	return diffs, nil
+}
+
+func bsonValue(v any) (bson.RawValue, error) {
+	if v == nil {
+		return bson.RawValue{Type: bson.TypeNull}, nil
+	}
+	typ, data, err := bson.MarshalValue(v)
+	return bson.RawValue{Type: typ, Value: data}, err
+}
+
+// rawText is a BSON value's type and bytes, equal only for the same value
+// of the same type.
+func rawText(v bson.RawValue) string { return string(rune(v.Type)) + string(v.Value) }
+
+func bsonText(v bson.RawValue, ok bool) string {
+	if !ok {
+		return "no field"
+	}
+	var x any
+	if err := v.Unmarshal(&x); err != nil {
+		return abbrev(v.String())
+	}
+	return abbrev(fmt.Sprint(x))
 }
 
 func (s *mongoStore) write(ctx context.Context, t *table, models []mongo.WriteModel) error {

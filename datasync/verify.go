@@ -31,15 +31,14 @@ func (c TableCheck) OK() bool {
 	return c.Problem == "" && c.Missing == 0 && c.Different == 0 && c.Extra == 0
 }
 
-// Verify compares the source's tables with a SQL target as the job copies
+// Verify compares the source's tables with the target as the job copies
 // them, with the same Tables, Exclude, Columns, Where, Add, Rename, Names
-// and Types, row by row by primary key. Columns of TargetAdd are not
-// compared. Rows that change while Verify runs can show as different: run
-// it when the source is quiet, or again on the tables it reports.
+// and Types, row by row by primary key: a SQL table's columns, or the fields
+// of an Elasticsearch, OpenSearch or MongoDB document. Columns of TargetAdd
+// are not compared. Rows that change while Verify runs can show as
+// different: run it when the source is quiet, or again on the tables it
+// reports.
 func Verify(ctx context.Context, opts Options) ([]TableCheck, error) {
-	if opts.TargetURL != "" {
-		return nil, fmt.Errorf("verify compares with SQL targets only, not %s", opts.TargetURL[:strings.Index(opts.TargetURL, ":")])
-	}
 	if opts.Batch <= 0 {
 		opts.Batch = DefaultBatch
 	}
@@ -48,20 +47,16 @@ func Verify(ctx context.Context, opts Options) ([]TableCheck, error) {
 		return nil, fmt.Errorf("source: %w", err)
 	}
 	defer src.conn.Close()
+	if opts.TargetURL != "" {
+		return verifyDocs(ctx, src, opts)
+	}
 	dst, err := open(ctx, opts.Target, opts.TargetDialect)
 	if err != nil {
 		return nil, fmt.Errorf("target: %w", err)
 	}
 	defer dst.conn.Close()
-	all, err := inspect(ctx, src.conn, src.family, src.family != dst.family)
+	tables, err := verifiedTables(ctx, src, src.family != dst.family, opts)
 	if err != nil {
-		return nil, fmt.Errorf("source: %w", err)
-	}
-	tables, err := selectTables(all, opts.Tables, opts.Exclude, src.family)
-	if err != nil {
-		return nil, err
-	}
-	if err := applyRules(ctx, src, tables, opts); err != nil {
 		return nil, err
 	}
 	rename(opts.Names, opts.Rename, dst.family, tables)
@@ -83,6 +78,68 @@ func Verify(ctx context.Context, opts Options) ([]TableCheck, error) {
 			return out, fmt.Errorf("%s: %w", t.name, err)
 		}
 		out = append(out, c)
+	}
+	return out, nil
+}
+
+// verifiedTables are the source's tables the job copies, with its rules.
+func verifiedTables(ctx context.Context, src *endpoint, cross bool, opts Options) ([]*table, error) {
+	all, err := inspect(ctx, src.conn, src.family, cross)
+	if err != nil {
+		return nil, fmt.Errorf("source: %w", err)
+	}
+	tables, err := selectTables(all, opts.Tables, opts.Exclude, src.family)
+	if err != nil {
+		return nil, err
+	}
+	return tables, applyRules(ctx, src, tables, opts)
+}
+
+// docVerifier reads back what a document store holds, for Verify.
+type docVerifier interface {
+	// count is how many documents t's index or collection holds; exists is
+	// false when there is none.
+	count(ctx context.Context, t *table) (n int64, exists bool, err error)
+	// compare reads the documents of page's rows and returns how each
+	// differs from what the store writes for it.
+	compare(ctx context.Context, t *table, page []any) ([]rowDiff, error)
+}
+
+// rowDiff is how the target differs for the row at index row of a page:
+// what is empty when it has no such row.
+type rowDiff struct {
+	row  int
+	what string
+}
+
+func verifyDocs(ctx context.Context, src *endpoint, opts Options) ([]TableCheck, error) {
+	st, err := openDocStore(ctx, opts)
+	if err != nil {
+		return nil, fmt.Errorf("target: %w", err)
+	}
+	defer func() { _ = st.close() }()
+	tables, err := verifiedTables(ctx, src, true, opts)
+	if err != nil {
+		return nil, err
+	}
+	opts.check = true
+	if err := st.prepare(ctx, src, opts, tables); err != nil {
+		return nil, err
+	}
+	v := st.(docVerifier)
+	var out []TableCheck
+	for _, t := range tables {
+		check := TableCheck{Table: t.name}
+		var ok bool
+		if check.Target, ok, err = v.count(ctx, t); err != nil {
+			return out, fmt.Errorf("%s: %w", t.name, err)
+		}
+		if !ok {
+			check.Problem = "the target has no " + t.out()
+		} else if err := compareRows(ctx, src, t, opts.Batch, &check, func(page []any) ([]rowDiff, error) { return v.compare(ctx, t, page) }); err != nil {
+			return out, fmt.Errorf("%s: %w", t.name, err)
+		}
+		out = append(out, check)
 	}
 	return out, nil
 }
@@ -115,18 +172,59 @@ func verifyTable(ctx context.Context, src, dst *endpoint, t *table, target []*ta
 		return check, err
 	}
 	keyIdx := keyIndexes(t)
+	precise := precision(dst.family)
 	limit := min(batch, maxParams(dst.family)/len(t.key), 500)
+	err = compareRows(ctx, src, t, limit, &check, func(page []any) ([]rowDiff, error) {
+		per := len(t.cols)
+		var keys [][]any
+		for at := 0; at < len(page); at += per {
+			keys = append(keys, rowKey(keyIdx, page, at))
+		}
+		got, err := w.readTarget(ctx, probe, keyIdx, keys)
+		if err != nil {
+			return nil, err
+		}
+		var diffs []rowDiff
+		for r, key := range keys {
+			g, ok := got[keyText(t, key)]
+			if !ok {
+				diffs = append(diffs, rowDiff{row: r})
+				continue
+			}
+			for j, c := range t.cols {
+				want, k := page[r*per+j], c.kind
+				if c.dst != nil {
+					if want, err = convert(dst.family, c.kind, want, c.dst); err != nil {
+						return nil, err
+					}
+					k = c.dst.kind
+				}
+				if !sameValue(k, want, g[j], precise) {
+					diffs = append(diffs, rowDiff{row: r, what: fmt.Sprintf("%s: source %s, target %s", c.out(), abbrev(fmt.Sprint(want)), abbrev(fmt.Sprint(g[j])))})
+					break
+				}
+			}
+		}
+		return diffs, nil
+	})
+	return check, err
+}
+
+// compareRows reads t's rows from the source, limit at a time, has compare
+// tell how the target differs for each page, and counts it all in check.
+func compareRows(ctx context.Context, src *endpoint, t *table, limit int, check *TableCheck, compare func(page []any) ([]rowDiff, error)) error {
+	keyIdx := keyIndexes(t)
 	first, err := src.conn.PrepareContext(ctx, pageQuery(src.family, t, true, limit))
 	if err != nil {
-		return check, err
+		return err
 	}
 	defer func() { _ = first.Close() }()
 	next, err := src.conn.PrepareContext(ctx, pageQuery(src.family, t, false, limit))
 	if err != nil {
-		return check, err
+		return err
 	}
 	defer func() { _ = next.Close() }()
-	precise := precision(dst.family)
+	per := len(t.cols)
 	var after []any
 	for {
 		var args []any
@@ -140,44 +238,26 @@ func verifyTable(ctx context.Context, src, dst *endpoint, t *table, target []*ta
 		}
 		rows, err := stmt.QueryContext(ctx, args...)
 		if err != nil {
-			return check, err
+			return err
 		}
 		page, last, err := readPage(rows, t, keyIdx)
 		if err != nil {
-			return check, err
+			return err
 		}
-		per := len(t.cols)
 		n := len(page) / per
 		check.Rows += int64(n)
-		var keys [][]any
-		for at := 0; at < len(page); at += per {
-			keys = append(keys, rowKey(keyIdx, page, at))
-		}
-		got, err := w.readTarget(ctx, probe, keyIdx, keys)
+		diffs, err := compare(page)
 		if err != nil {
-			return check, err
+			return err
 		}
-		for at := 0; at < len(page); at += per {
-			key := rowKey(keyIdx, page, at)
-			g, ok := got[keyText(t, key)]
-			if !ok {
+		for _, d := range diffs {
+			key := rowKey(keyIdx, page, d.row*per)
+			if d.what == "" {
 				check.Missing++
 				check.note("missing " + showKey(t, key))
-				continue
-			}
-			for j, c := range t.cols {
-				want, k := page[at+j], c.kind
-				if c.dst != nil {
-					if want, err = convert(dst.family, c.kind, want, c.dst); err != nil {
-						return check, err
-					}
-					k = c.dst.kind
-				}
-				if !sameValue(k, want, g[j], precise) {
-					check.Different++
-					check.note(fmt.Sprintf("%s differs in %s: source %s, target %s", showKey(t, key), c.out(), abbrev(fmt.Sprint(want)), abbrev(fmt.Sprint(g[j]))))
-					break
-				}
+			} else {
+				check.Different++
+				check.note(showKey(t, key) + " differs in " + d.what)
 			}
 		}
 		if n < limit {
@@ -189,7 +269,7 @@ func verifyTable(ctx context.Context, src, dst *endpoint, t *table, target []*ta
 	if check.Extra > 0 {
 		check.note(fmt.Sprintf("%d rows on the target that the source does not have", check.Extra))
 	}
-	return check, nil
+	return nil
 }
 
 func (c *TableCheck) note(s string) {

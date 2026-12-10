@@ -431,32 +431,142 @@ func (s *searchStore) pageSize(*table) int { return s.batch }
 
 // addRows adds an index action for each row of page.
 func (s *searchStore) addRows(ctx context.Context, b *bulk, t *table, page []any) error {
-	per := len(t.cols)
 	var doc []byte
-	for at := 0; at < len(page); at += per {
+	for at := 0; at < len(page); at += len(t.cols) {
 		id, err := s.docID(t, rowKey(s.keys[t], page, at))
 		if err != nil {
 			return err
 		}
-		doc = append(doc[:0], '{')
-		for i, c := range t.cols {
-			if page[at+i] == nil {
-				continue
-			}
-			if len(doc) > 1 {
-				doc = append(doc, ',')
-			}
-			doc = appendJSONString(doc, c.out())
-			doc = append(doc, ':')
-			if doc, err = s.value(doc, c, page[at+i]); err != nil {
-				return err
-			}
+		if doc, err = s.doc(doc[:0], t, page, at); err != nil {
+			return err
 		}
-		if err := b.add(ctx, "index", t.out(), id, append(doc, '}')); err != nil {
+		if err := b.add(ctx, "index", t.out(), id, doc); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// doc appends the document for the row starting at page[at].
+func (s *searchStore) doc(buf []byte, t *table, page []any, at int) ([]byte, error) {
+	buf = append(buf, '{')
+	start := len(buf)
+	var err error
+	for i, c := range t.cols {
+		if page[at+i] == nil {
+			continue
+		}
+		if len(buf) > start {
+			buf = append(buf, ',')
+		}
+		buf = appendJSONString(buf, c.out())
+		buf = append(buf, ':')
+		if buf, err = s.value(buf, c, page[at+i]); err != nil {
+			return nil, err
+		}
+	}
+	return append(buf, '}'), nil
+}
+
+func (s *searchStore) count(ctx context.Context, t *table) (int64, bool, error) {
+	path := "/" + url.PathEscape(t.out())
+	status, _, err := s.do(ctx, http.MethodPost, path+"/_refresh", nil)
+	if err != nil || status == http.StatusNotFound {
+		return 0, false, err
+	}
+	_, out, err := s.do(ctx, http.MethodGet, path+"/_count", nil)
+	if err != nil {
+		return 0, true, err
+	}
+	var r struct{ Count int64 }
+	return r.Count, true, json.Unmarshal(out, &r)
+}
+
+func (s *searchStore) compare(ctx context.Context, t *table, page []any) ([]rowDiff, error) {
+	per := len(t.cols)
+	var ids []string
+	for at := 0; at < len(page); at += per {
+		id, err := s.docID(t, rowKey(s.keys[t], page, at))
+		if err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	body, err := json.Marshal(map[string]any{"ids": ids})
+	if err != nil {
+		return nil, err
+	}
+	_, out, err := s.do(ctx, http.MethodPost, "/"+url.PathEscape(t.out())+"/_mget", body)
+	if err != nil {
+		return nil, err
+	}
+	var r struct {
+		Docs []struct {
+			ID     string          `json:"_id"`
+			Found  bool            `json:"found"`
+			Source json.RawMessage `json:"_source"`
+		}
+	}
+	if err := json.Unmarshal(out, &r); err != nil {
+		return nil, err
+	}
+	got := map[string]json.RawMessage{}
+	for _, d := range r.Docs {
+		if d.Found {
+			got[d.ID] = d.Source
+		}
+	}
+	var diffs []rowDiff
+	var doc []byte
+	for row, id := range ids {
+		src, ok := got[id]
+		if !ok {
+			diffs = append(diffs, rowDiff{row: row})
+			continue
+		}
+		if doc, err = s.doc(doc[:0], t, page, row*per); err != nil {
+			return nil, err
+		}
+		if what := docDiff(t, doc, src); what != "" {
+			diffs = append(diffs, rowDiff{row: row, what: what})
+		}
+	}
+	return diffs, nil
+}
+
+// docDiff names the first of t's fields in which the JSON documents want
+// and got differ, with both values; "" when none does.
+func docDiff(t *table, want, got []byte) string {
+	var w, g map[string]any
+	for _, x := range []struct {
+		b []byte
+		m *map[string]any
+	}{{want, &w}, {got, &g}} {
+		d := json.NewDecoder(bytes.NewReader(x.b))
+		d.UseNumber()
+		if err := d.Decode(x.m); err != nil {
+			return "the document: " + err.Error()
+		}
+	}
+	for _, c := range t.cols {
+		a, inW := w[c.out()]
+		b, inG := g[c.out()]
+		if inW != inG || inW && !jsonEqual(a, b) {
+			return fmt.Sprintf("%s: source %s, target %s", c.out(), fieldText(a, inW), fieldText(b, inG))
+		}
+	}
+	return ""
+}
+
+func fieldText(v any, ok bool) string {
+	if !ok {
+		return "no field"
+	}
+	b, _ := json.Marshal(v)
+	return abbrev(string(b))
 }
 
 func (s *searchStore) writePage(ctx context.Context, t *table, page []any, st state) error {

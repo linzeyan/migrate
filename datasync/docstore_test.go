@@ -381,6 +381,10 @@ func TestCopyEveryTypeToDocumentStores(t *testing.T) {
 		if m := docMismatch(t, src, dst, "types", opts); m != "" {
 			t.Fatal(m)
 		}
+		checks, err := Verify(context.Background(), opts)
+		if err != nil || len(checks) != 1 || !checks[0].OK() {
+			t.Fatalf("verify right after the copy: %+v %v", checks, err)
+		}
 	})
 }
 

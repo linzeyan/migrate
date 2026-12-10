@@ -259,3 +259,33 @@ func TestVerifyFindsWhatDiffers(t *testing.T) {
 		}
 	})
 }
+
+func TestVerifyComparesDocuments(t *testing.T) {
+	eachDocTarget(t, func(t *testing.T, dst docTarget) {
+		src := testdb.Open(t, "sqlite")
+		createOrders(t, src)
+		opts := Options{Source: src.DB, SourceDialect: src.Dialect, TargetURL: dst.url, Batch: 2,
+			Rename: map[string]string{"orders.qty": "quantity"}, Where: map[string]string{"orders": "status <> 'draft'"}}
+		if err := Copy(context.Background(), opts); err != nil {
+			t.Fatal(err)
+		}
+		checks, err := Verify(context.Background(), opts)
+		if err != nil || len(checks) != 1 || !checks[0].OK() || checks[0].Rows != 2 {
+			t.Fatalf("right after the copy: %+v %v", checks, err)
+		}
+		exec(t, src, `UPDATE orders SET qty = 7, note = NULL WHERE id = 3`, `DELETE FROM orders WHERE id = 1`,
+			`INSERT INTO orders VALUES (4, 'open', 1, 1, 'd')`)
+		checks, err = Verify(context.Background(), opts)
+		if err != nil || len(checks) != 1 {
+			t.Fatal(checks, err)
+		}
+		c := checks[0]
+		if c.Missing != 1 || c.Different != 1 || c.Extra != 1 || !strings.Contains(strings.Join(c.Examples, "\n"), "row id=3 differs in quantity: source 7, target 3") {
+			t.Fatalf("got %+v", c)
+		}
+		opts.Tables, opts.Rename = []string{"orders"}, map[string]string{"orders": "elsewhere"}
+		if checks, err = Verify(context.Background(), opts); err != nil || checks[0].Problem != "the target has no elsewhere" {
+			t.Fatalf("a missing index or collection: %+v %v", checks, err)
+		}
+	})
+}
