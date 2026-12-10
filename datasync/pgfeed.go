@@ -177,11 +177,11 @@ func (f *pgFeed) read(ctx context.Context, from, until string, batch int, apply 
 			}
 			col := tuple.Columns[c]
 			if col.DataType != pglogrepl.TupleDataTypeText {
-				return nil, fmt.Errorf("%s: key column %s came as %c, not text", rel.t.name, rel.t.cols[c].name, col.DataType)
+				return nil, fmt.Errorf("%s: key column %s came as %c, not text", rel.t.name, rel.t.sourceCols()[c].name, col.DataType)
 			}
 			text := string(col.Data)
 			key[i] = text
-			if rel.t.cols[c].kind == kindBytes {
+			if rel.t.sourceCols()[c].kind == kindBytes {
 				if key[i], err = hex.DecodeString(strings.TrimPrefix(text, `\x`)); err != nil {
 					return nil, fmt.Errorf("%s: key %q: %w", rel.t.name, text, err)
 				}
@@ -254,9 +254,9 @@ func (f *pgFeed) read(ctx context.Context, from, until string, batch int, apply 
 			for _, c := range m.Columns {
 				names = append(names, c.Name)
 			}
-			same := len(names) == len(t.cols)
+			same := len(names) == len(t.sourceCols())
 			for j := 0; same && j < len(names); j++ {
-				same = names[j] == t.cols[j].name
+				same = names[j] == t.sourceCols()[j].name
 			}
 			if !same {
 				return fmt.Errorf("%s changed on the source (columns are now %s); copy it again", t.name, strings.Join(names, ", "))
@@ -266,7 +266,7 @@ func (f *pgFeed) read(ctx context.Context, from, until string, batch int, apply 
 			}
 			rel := &pgRelation{t: t}
 			for _, k := range t.key {
-				rel.keyIdx = append(rel.keyIdx, slices.Index(t.cols, k))
+				rel.keyIdx = append(rel.keyIdx, slices.Index(t.sourceCols(), k))
 			}
 			relations[m.RelationID] = rel
 		case *pglogrepl.InsertMessage:

@@ -28,6 +28,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -73,6 +74,22 @@ type Options struct {
 	// number, timestamp to date) has every source value checked; the copy
 	// stops listing the values that would change.
 	Types map[string]string
+	// Rename gives tables and columns target names of your choosing, keyed
+	// by source "table" or "table.column": {"users": "app_users",
+	// "users.fname": "first_name"}. It wins over Names.
+	Rename map[string]string
+	// Columns copies only some columns of a table, keyed by source table;
+	// the columns of its primary key must be among them.
+	Columns map[string][]string
+	// Where copies only the rows of a table that match a condition, keyed
+	// by source table and written in the source's SQL: {"orders":
+	// "status <> 'draft'"}. While following changes, a row that stops
+	// matching is deleted from the target.
+	Where map[string]string
+	// Add gives tables more columns, keyed by "table.column" with the new
+	// column's target name; the source computes each for every row it
+	// reads.
+	Add map[string]Computed
 	// Progress, when set, is called after every committed page, once for
 	// each table that was already complete, and, in Sync, for every table
 	// a committed batch of changes touched.
@@ -84,6 +101,14 @@ type Options struct {
 	// committed before the copy finished, instead of following changes
 	// until ctx is cancelled.
 	Once bool
+}
+
+// Computed is a column Options.Add adds: Expr is an expression in the
+// source's SQL over the table's columns, such as 'eu' or price * qty, and
+// Type its type in the source's SQL, such as varchar(10) or numeric(12,2).
+type Computed struct {
+	Type string
+	Expr string
 }
 
 // Progress reports one table's state.
@@ -211,6 +236,9 @@ func run(ctx context.Context, opts Options, following bool) error {
 	if err != nil {
 		return err
 	}
+	if err := applyRules(ctx, src, tables, opts); err != nil {
+		return err
+	}
 	if err := dst.prepare(ctx, src, opts, tables); err != nil {
 		return err
 	}
@@ -296,6 +324,105 @@ func selectTables(all []*table, names []string, srcFamily string) ([]*table, err
 		return nil, fmt.Errorf("cannot copy:\n  %s", strings.Join(problems, "\n  "))
 	}
 	return out, nil
+}
+
+// applyRules applies Options.Columns, Where and Add to tables, checks that
+// Rename names only them, and runs each changed table's query once on the
+// source, so a mistake stops the copy before anything is written.
+func applyRules(ctx context.Context, src *endpoint, tables []*table, opts Options) error {
+	byName := map[string]*table{}
+	for _, t := range tables {
+		byName[t.name] = t
+	}
+	var problems []string
+	find := func(what, spec string) (*table, string) {
+		tn, cn, _ := strings.Cut(spec, ".")
+		t := byName[tn]
+		if t == nil {
+			problems = append(problems, fmt.Sprintf("%s %s: no such table among the tables being copied", what, spec))
+		}
+		return t, cn
+	}
+	for tn, cols := range opts.Columns {
+		t, _ := find("--columns", tn)
+		if t == nil {
+			continue
+		}
+		var keep []*column
+		for _, c := range t.cols {
+			if slices.Contains(cols, c.name) {
+				keep = append(keep, c)
+			}
+		}
+		for _, n := range cols {
+			if t.col(n) == nil {
+				problems = append(problems, fmt.Sprintf("--columns %s: %s has no column %s", tn, tn, n))
+			}
+		}
+		for _, k := range t.key {
+			if !slices.Contains(keep, k) {
+				problems = append(problems, fmt.Sprintf("--columns %s: the primary key column %s must be copied", tn, k.name))
+			}
+		}
+		t.source, t.cols = t.sourceCols(), keep
+	}
+	for tn, cond := range opts.Where {
+		if t, _ := find("--where", tn); t != nil {
+			t.where = cond
+		}
+	}
+	specs := slices.Sorted(maps.Keys(opts.Add))
+	for _, spec := range specs {
+		add := opts.Add[spec]
+		t, cn := find("--add", spec)
+		if t == nil {
+			continue
+		}
+		if cn == "" || add.Expr == "" || add.Type == "" {
+			problems = append(problems, fmt.Sprintf("--add %s: needs table.column, a type and an expression", spec))
+			continue
+		}
+		if t.col(cn) != nil {
+			problems = append(problems, fmt.Sprintf("--add %s: %s already has a column %s", spec, t.name, cn))
+			continue
+		}
+		c, err := targetColumn(src.family, add.Type)
+		if err != nil {
+			problems = append(problems, fmt.Sprintf("--add %s: %v", spec, err))
+			continue
+		}
+		c.name, c.to, c.expr, c.added, c.nullable = cn, cn, "("+add.Expr+")", true, true
+		t.source, t.cols = t.sourceCols(), append(slices.Clone(t.cols), c)
+	}
+	for spec := range opts.Rename {
+		t, cn := find("--rename", spec)
+		if t != nil && cn != "" && slices.IndexFunc(t.cols, func(c *column) bool { return c.name == cn && !c.added }) < 0 {
+			problems = append(problems, fmt.Sprintf("--rename %s: %s has no column %s among the ones copied", spec, t.name, cn))
+		}
+	}
+	if len(problems) == 0 {
+		for _, t := range tables {
+			if t.source == nil && t.where == "" {
+				continue
+			}
+			q := "SELECT " + selectList(src.family, t) + " FROM " + quoteIdent(src.family, t.name) + " WHERE 1 = 0"
+			if t.where != "" {
+				q += " AND (" + t.where + ")"
+			}
+			rows, err := src.conn.QueryContext(ctx, q)
+			if err == nil {
+				err = closeRows(rows)
+			}
+			if err != nil {
+				problems = append(problems, fmt.Sprintf("%s: the source cannot run its --where or --add: %v", t.name, err))
+			}
+		}
+	}
+	if len(problems) > 0 {
+		slices.Sort(problems)
+		return fmt.Errorf("cannot copy:\n  %s", strings.Join(problems, "\n  "))
+	}
+	return nil
 }
 
 func tableExists(ctx context.Context, e *endpoint, name string) (bool, error) {
@@ -432,41 +559,72 @@ func copyTable(ctx context.Context, src *endpoint, dst store, t *table, opts Opt
 	}
 	defer func() { _ = nextStmt.Close() }()
 
-	for {
-		var rows *sql.Rows
-		if st.lastKey == nil {
-			rows, err = firstStmt.QueryContext(ctx)
-		} else {
-			last := make([]any, len(st.lastKey))
-			for i, v := range st.lastKey {
-				last[i] = keyArg(src.family, t.key[i].kind, t.key[i].native, v)
+	readCtx, stop := context.WithCancel(ctx)
+	pages := make(chan sourcePage)
+	defer func() {
+		stop()
+		for range pages {
+		}
+	}()
+	go func() {
+		defer close(pages)
+		after := st.lastKey
+		for {
+			var rows *sql.Rows
+			var err error
+			if after == nil {
+				rows, err = firstStmt.QueryContext(readCtx)
+			} else {
+				args := make([]any, len(after))
+				for i, v := range after {
+					args[i] = keyArg(src.family, t.key[i].kind, t.key[i].native, v)
+				}
+				rows, err = nextStmt.QueryContext(readCtx, keyArgs(args)...)
 			}
-			rows, err = nextStmt.QueryContext(ctx, keyArgs(last)...)
+			p := sourcePage{err: err}
+			if err == nil {
+				p.rows, p.last, p.err = readPage(rows, t, keyIdx)
+			}
+			select {
+			case pages <- p:
+			case <-readCtx.Done():
+				return
+			}
+			if p.err != nil || len(p.rows)/len(t.cols) < limit {
+				return
+			}
+			after = p.last
 		}
-		if err != nil {
-			return err
+	}()
+
+	for p := range pages {
+		if p.err != nil {
+			return p.err
 		}
-		page, last, err := readPage(rows, t, keyIdx)
-		if err != nil {
-			return err
-		}
-		n := len(page) / len(t.cols)
+		n := len(p.rows) / len(t.cols)
 		next := state{done: n < limit, lastKey: st.lastKey, rows: st.rows + int64(n)}
 		if n > 0 {
-			next.lastKey = last
+			next.lastKey = p.last
 		}
-		if err := dst.writePage(ctx, t, page, next); err != nil {
+		if err := dst.writePage(ctx, t, p.rows, next); err != nil {
 			return err
 		}
 		st = next
-		done := st.done
 		if opts.Progress != nil {
-			opts.Progress(Progress{Table: t.name, Rows: st.rows, Done: done})
+			opts.Progress(Progress{Table: t.name, Rows: st.rows, Done: st.done})
 		}
-		if done {
+		if st.done {
 			return nil
 		}
 	}
+	return ctx.Err()
+}
+
+// sourcePage is a page copyTable's reader read: canonical rows and the raw
+// key of the last one.
+type sourcePage struct {
+	rows, last []any
+	err        error
 }
 
 func saveState(ctx context.Context, tx *sql.Tx, dst *endpoint, job, tbl string, done bool, key any, rows int64) error {

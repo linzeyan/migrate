@@ -25,14 +25,23 @@ type settings struct {
 }
 
 type syncSettings struct {
-	Source   string            `toml:"source"`
-	Target   string            `toml:"target"`
-	Tables   []string          `toml:"tables"`
-	Batch    int               `toml:"batch"`
-	Names    string            `toml:"names"`
-	Once     bool              `toml:"once"`
-	CopyOnly bool              `toml:"copy_only"`
-	Types    map[string]string `toml:"types"`
+	Source   string              `toml:"source"`
+	Target   string              `toml:"target"`
+	Tables   []string            `toml:"tables"`
+	Batch    int                 `toml:"batch"`
+	Names    string              `toml:"names"`
+	Once     bool                `toml:"once"`
+	CopyOnly bool                `toml:"copy_only"`
+	Types    map[string]string   `toml:"types"`
+	Rename   map[string]string   `toml:"rename"`
+	Columns  map[string][]string `toml:"columns"`
+	Where    map[string]string   `toml:"where"`
+	Add      map[string]computed `toml:"add"`
+}
+
+type computed struct {
+	Type string `toml:"type"`
+	Expr string `toml:"expr"`
 }
 
 type fileConfig struct {

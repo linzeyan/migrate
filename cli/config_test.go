@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/linzeyan/migrate"
+	"github.com/linzeyan/migrate/dburl"
 )
 
 func writeConfig(t *testing.T, dir, body string) string {
@@ -207,6 +208,10 @@ func TestExampleConfigIsValid(t *testing.T) {
 	if !strings.Contains(c.Database, "db.internal") || len(c.sync) != 2 || c.sync["default"].Types["users.age"] != "smallint" || !c.sync["reports"].Once {
 		t.Fatalf("%+v", c)
 	}
+	d := c.sync["default"]
+	if d.Rename["users.fname"] != "first_name" || len(d.Columns["users"]) != 4 || d.Where["orders"] == "" || d.Add["orders.region"].Expr != "'eu'" {
+		t.Fatalf("rename, columns, where and add: %+v", d)
+	}
 }
 
 func TestLintCommand(t *testing.T) {
@@ -257,4 +262,52 @@ func FuzzMakeName(f *testing.F) {
 			t.Fatalf("%q: %v", name, err)
 		}
 	})
+}
+
+// Rules come from flags and from [sync.JOB]; a flag wins for its key.
+func TestSyncRulesFromFlagsAndConfig(t *testing.T) {
+	clearEnv(t)
+	dir := t.TempDir()
+	t.Chdir(dir)
+	if err := os.MkdirAll("migrations", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("migrations/1_users.sql", []byte("-- +migrate Up\nCREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, secret TEXT, kind TEXT);\n"+
+		"INSERT INTO users VALUES (1, 'ada', 'x', 'admin'), (2, 'bob', 'y', 'bot');\n-- +migrate Down\nDROP TABLE users;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeConfig(t, dir, `
+database = "sqlite://app.db"
+[sync.default]
+source = "sqlite://app.db"
+target = "sqlite://copy.db"
+copy_only = true
+[sync.default.rename]
+users = "people"
+[sync.default.columns]
+users = ["id", "name", "kind"]
+[sync.default.where]
+users = "kind = 'nobody'"
+[sync.default.add]
+"users.origin" = { type = "text", expr = "'file'" }
+`)
+	if code, out, stderr := runCLI(t, "up"); code != 0 {
+		t.Fatalf("up: %d %q %q", code, out, stderr)
+	}
+	code, out, stderr := runCLI(t, "sync", "--where", "users=kind <> 'bot'", "--add", "users.origin:text='flag'", "--rename", "users.name=full_name")
+	if code != 0 || out != "users: copied 1 rows\n" {
+		t.Fatalf("sync: %d %q %q", code, out, stderr)
+	}
+	db, _, err := dburl.Open("sqlite://" + filepath.Join(dir, "copy.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var row string
+	if err := db.QueryRow(`SELECT id || ',' || full_name || ',' || kind || ',' || origin FROM people`).Scan(&row); err != nil || row != "1,ada,admin,flag" {
+		t.Fatalf("people: %q %v", row, err)
+	}
+	if code, _, stderr := runCLI(t, "sync", "--add", "users.x=1"); code != 2 || !strings.Contains(stderr, "table.column:TYPE=EXPRESSION") {
+		t.Fatalf("a malformed --add is a usage error: %d %q", code, stderr)
+	}
 }

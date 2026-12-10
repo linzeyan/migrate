@@ -69,7 +69,7 @@ func (s *sqlStore) family() string { return s.dst.family }
 
 func (s *sqlStore) prepare(ctx context.Context, src *endpoint, opts Options, tables []*table) error {
 	s.src, s.batch = src.family, opts.Batch
-	rename(opts.Names, s.dst.family, tables)
+	rename(opts.Names, opts.Rename, s.dst.family, tables)
 	var err error
 	if s.fold, err = targetFolding(ctx, s.dst); err != nil {
 		return fmt.Errorf("target: %w", err)

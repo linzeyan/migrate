@@ -214,10 +214,11 @@ func reshaped(ctx context.Context, src *endpoint, cross bool, tables []*table, w
 }
 
 func sameShape(a, b *table) bool {
-	if len(a.cols) != len(b.cols) || len(a.key) != len(b.key) {
+	cols := a.sourceCols()
+	if len(cols) != len(b.cols) || len(a.key) != len(b.key) {
 		return false
 	}
-	for i, c := range a.cols {
+	for i, c := range cols {
 		if c.name != b.cols[i].name || c.native != b.cols[i].native {
 			return false
 		}
@@ -252,7 +253,10 @@ func refetch(ctx context.Context, src *endpoint, t *table, keys [][]any) ([]any,
 			}
 		}
 		q := "SELECT " + selectList(src.family, t) + " FROM " + quoteIdent(src.family, t.name) +
-			" WHERE " + keyMatch(src.family, names, len(chunk), nil)
+			" WHERE (" + keyMatch(src.family, names, len(chunk), nil) + ")"
+		if t.where != "" {
+			q += " AND (" + t.where + ")"
+		}
 		if src.family == "mysql" {
 			q += " LOCK IN SHARE MODE"
 		}

@@ -58,8 +58,15 @@ func pageQuery(family string, t *table, first bool, limit int) string {
 	}
 	b.WriteString(selectList(family, t))
 	b.WriteString(" FROM " + quoteIdent(family, t.name))
+	if t.where != "" {
+		b.WriteString(" WHERE (" + t.where + ")")
+		if !first {
+			b.WriteString(" AND (")
+		}
+	} else if !first {
+		b.WriteString(" WHERE (")
+	}
 	if !first {
-		b.WriteString(" WHERE ")
 		n := 0
 		for i := range t.key {
 			if i > 0 {
@@ -79,6 +86,7 @@ func pageQuery(family string, t *table, first bool, limit int) string {
 			}
 			b.WriteString(")")
 		}
+		b.WriteString(")")
 	}
 	b.WriteString(" ORDER BY ")
 	for i, k := range t.key {

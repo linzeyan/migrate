@@ -146,7 +146,7 @@ func (f *msFeed) checkLOBLimit(ctx context.Context, table string) error {
 		if t.name != table {
 			continue
 		}
-		for _, c := range t.cols {
+		for _, c := range t.sourceCols() {
 			n := strings.ToLower(c.native)
 			if strings.HasSuffix(n, "(max)") || n == "text" || n == "ntext" || n == "image" || n == "xml" {
 				cols = append(cols, c.name)

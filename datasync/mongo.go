@@ -56,7 +56,7 @@ func (s *mongoStore) family() string { return "mongodb" }
 func (s *mongoStore) close() error { return s.client.Disconnect(context.Background()) }
 
 func (s *mongoStore) prepare(_ context.Context, _ *endpoint, opts Options, tables []*table) error {
-	rename(opts.Names, "mongodb", tables)
+	rename(opts.Names, opts.Rename, "mongodb", tables)
 	for _, t := range tables {
 		s.keys[t] = keyIndexes(t)
 	}
@@ -212,6 +212,9 @@ func (s *mongoStore) rowModels(t *table, page []any, models []mongo.WriteModel) 
 		doc := make(bson.D, 0, per+1)
 		doc = append(doc, bson.E{Key: "_id", Value: id})
 		for i, c := range t.cols {
+			if page[at+i] == nil {
+				continue
+			}
 			v, err := s.value(t, c, page[at+i])
 			if err != nil {
 				return nil, err

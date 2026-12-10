@@ -100,6 +100,18 @@ Commands:
                     --names STYLE   keep (default): names and case as the source has
                                     them; convention: snake_case, PascalCase on
                                     SQL Server, camelCase on MongoDB
+                    --rename T=NAME, --rename T.C=NAME
+                                    name table T or its column C on the target;
+                                    repeatable, wins over --names
+                    --columns T=a,b copy only these columns of table T (with
+                                    its primary key); repeatable
+                    --where T=COND  copy only the rows of table T matching COND,
+                                    in the source's SQL; a row that stops
+                                    matching is deleted from the target
+                    --add T.C:TYPE=EXPR
+                                    add column C to table T, computed by the
+                                    source: TYPE and EXPR in the source's SQL,
+                                    e.g. --add "orders.region:varchar(10)='eu'"
                     --once          stop once the target has caught up
                     --copy-only     copy the tables and exit, without reading
                                     the source's changes
@@ -166,6 +178,9 @@ type globals struct {
 	batch                int
 	once, copyOnly       bool
 	types                map[string]string
+	rename, where        map[string]string
+	columns              map[string][]string
+	add                  map[string]datasync.Computed
 }
 
 func run(ctx context.Context, opts Options, args []string, stdout io.Writer) error {
@@ -218,6 +233,40 @@ func run(ctx context.Context, opts Options, args []string, stdout io.Writer) err
 				return fmt.Errorf("--type wants table.column=TYPE, got %q", s)
 			}
 			g.types[col] = typ
+			return nil
+		})
+		g.rename, g.where, g.columns, g.add = map[string]string{}, map[string]string{}, map[string][]string{}, map[string]datasync.Computed{}
+		fset.Func("rename", "", func(s string) error {
+			from, to, ok := strings.Cut(s, "=")
+			if !ok || from == "" || to == "" {
+				return fmt.Errorf("--rename wants table=NAME or table.column=NAME, got %q", s)
+			}
+			g.rename[from] = to
+			return nil
+		})
+		fset.Func("columns", "", func(s string) error {
+			tbl, cols, ok := strings.Cut(s, "=")
+			if !ok || tbl == "" || cols == "" {
+				return fmt.Errorf("--columns wants table=a,b,c, got %q", s)
+			}
+			g.columns[tbl] = splitList(cols)
+			return nil
+		})
+		fset.Func("where", "", func(s string) error {
+			tbl, cond, ok := strings.Cut(s, "=")
+			if !ok || tbl == "" || cond == "" {
+				return fmt.Errorf("--where wants table=CONDITION, got %q", s)
+			}
+			g.where[tbl] = cond
+			return nil
+		})
+		fset.Func("add", "", func(s string) error {
+			head, expr, ok := strings.Cut(s, "=")
+			col, typ, typed := strings.Cut(head, ":")
+			if !ok || !typed || !strings.Contains(col, ".") || typ == "" || expr == "" {
+				return fmt.Errorf("--add wants table.column:TYPE=EXPRESSION, got %q", s)
+			}
+			g.add[col] = datasync.Computed{Type: typ, Expr: expr}
 			return nil
 		})
 	case "diff":
@@ -691,16 +740,11 @@ func runSync(ctx context.Context, g globals, rest []string, stdout io.Writer) er
 		return fmt.Errorf("source: %w", err)
 	}
 	defer src.Close()
-	var tables []string
-	for t := range strings.SplitSeq(g.tables, ",") {
-		if t = strings.TrimSpace(t); t != "" {
-			tables = append(tables, t)
-		}
-	}
 	opts := datasync.Options{
 		Source: src, SourceDialect: srcDialect, SourceURL: g.source,
 		Target: target.Target, TargetDialect: target.TargetDialect, TargetURL: target.TargetURL,
-		Tables: tables, Job: g.job, Batch: g.batch, Names: names, Types: g.types, Once: g.once,
+		Tables: splitList(g.tables), Job: g.job, Batch: g.batch, Names: names, Types: g.types, Once: g.once,
+		Rename: g.rename, Columns: g.columns, Where: g.where, Add: g.add,
 		Progress: func(p datasync.Progress) {
 			switch {
 			case p.Changes > 0:
@@ -724,6 +768,17 @@ func runSync(ctx context.Context, g globals, rest []string, stdout io.Writer) er
 		fmt.Fprintln(stdout, "stopped; run the same command again to continue")
 	}
 	return err
+}
+
+// splitList reads a comma-separated list, dropping blanks.
+func splitList(s string) []string {
+	var out []string
+	for v := range strings.SplitSeq(s, ",") {
+		if v = strings.TrimSpace(v); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 func printSyncStatus(w io.Writer, st datasync.JobStatus) {
@@ -785,10 +840,26 @@ func applyConfig(g *globals, set map[string]bool, path, env string) error {
 	if !set["copy-only"] {
 		g.copyOnly = g.copyOnly || s.CopyOnly
 	}
-	for col, typ := range s.Types {
-		if _, ok := g.types[col]; !ok && g.types != nil {
-			g.types[col] = typ
+	fill(g.types, s.Types)
+	fill(g.rename, s.Rename)
+	fill(g.where, s.Where)
+	fill(g.columns, s.Columns)
+	add := map[string]datasync.Computed{}
+	for col, a := range s.Add {
+		add[col] = datasync.Computed(a)
+	}
+	fill(g.add, add)
+	return nil
+}
+
+// fill copies the file's entries a flag did not give.
+func fill[V any](dst, file map[string]V) {
+	if dst == nil {
+		return
+	}
+	for k, v := range file {
+		if _, ok := dst[k]; !ok {
+			dst[k] = v
 		}
 	}
-	return nil
 }

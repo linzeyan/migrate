@@ -330,6 +330,38 @@ Either way the copy refuses names that would turn into the same object on the
 target: `Users` and `users` on SQL Server or SQLite, columns `id` and `ID`
 anywhere but PostgreSQL, a name longer than PostgreSQL's 63 bytes.
 
+`--rename` picks the names yourself, and wins over `--names`. It also keeps
+apart names the convention cannot, such as `a_b` and `ab`, which become `AB`
+and `Ab`, the same name on SQL Server's usual case-insensitive collation:
+
+```sh
+migrate sync … --rename users=customers --rename users.fname=first_name
+```
+
+Copy only part of a table, or more than it has, with rules the source runs:
+
+```sh
+migrate sync … --columns users=id,fname,email \
+  --where "orders=status <> 'draft'" \
+  --add "orders.region:varchar(10)='eu'" --add "order_items.amount:numeric(12,2)=price * quantity"
+```
+
+- `--columns T=a,b` copies only these columns; the primary key must be among
+  them.
+- `--where T=COND` copies only the rows matching `COND`. While following
+  changes, a row that stops matching is deleted from the target, and one that
+  starts matching is copied.
+- `--add T.C:TYPE=EXPR` adds column `C`, computed by the source for every row
+  it reads, so it follows changes to its inputs, even ones not copied.
+  `TYPE` and `EXPR` are in the source's SQL; on the target the column gets
+  the type sync would choose for a source column of that type.
+
+`COND` and `EXPR` run on the source as written. Before anything is copied,
+each rule is checked and the source runs each table's query once, so a typo
+stops the copy with every problem listed. In `migrate.toml` they are the
+`[sync.JOB.rename]`, `.columns`, `.where` and `.add` tables (see
+[examples/migrate.toml](examples/migrate.toml)).
+
 To get a different type than sync would choose, name it in the target's SQL:
 
 ```sh
@@ -381,8 +413,9 @@ the column types; an index that exists is used as it is.
 names Elasticsearch reserves (`_id`, `_source`…), MongoDB fields starting with
 `$` and tables whose lowercase names collide are refused before anything is
 written; `--names convention` gives snake_case, or camelCase on MongoDB.
-NaN and infinity cannot be stored in Elasticsearch or OpenSearch. A JSON
-`null` and SQL `NULL` both become `null`.
+NaN and infinity cannot be stored in Elasticsearch or OpenSearch. A SQL
+`NULL` leaves the field out of the document, so it stays apart from a JSON
+`null`, which is kept as `null`.
 
 These stores have no transactions, so each page is written first and its
 checkpoint, in a `migrate_sync` index or collection, after it: a run that dies

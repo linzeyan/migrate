@@ -473,7 +473,7 @@ func checkConversions(ctx context.Context, src *endpoint, family string, tables 
 			if c.dst == nil || safe(family, c, c.dst) {
 				continue
 			}
-			probe := &table{name: t.name, cols: append(slices.Clone(t.key), c), key: t.key}
+			probe := &table{name: t.name, cols: append(slices.Clone(t.key), c), key: t.key, where: t.where}
 			stmt, err := src.conn.PrepareContext(ctx, pageQuery(src.family, probe, true, math.MaxInt32))
 			if err != nil {
 				return nil, err

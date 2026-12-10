@@ -45,6 +45,7 @@ type column struct {
 	scale    int
 	nullable bool
 	expr     string
+	added    bool
 	err      error
 	to       string
 	dst      *column
@@ -58,6 +59,18 @@ type table struct {
 	to   string
 	cols []*column
 	key  []*column
+	// source is every column the source table has, when cols holds only
+	// some of them or columns Options.Add computes.
+	source []*column
+	where  string
+}
+
+// sourceCols is every column of the source table, in its order.
+func (t *table) sourceCols() []*column {
+	if t.source != nil {
+		return t.source
+	}
+	return t.cols
 }
 
 func (t *table) col(name string) *column {

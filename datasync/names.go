@@ -112,21 +112,34 @@ func camelCase(s string) string {
 	return string(unicode.ToLower(r)) + p[n:]
 }
 
-func rename(style Names, family string, tables []*table) {
-	if style != NamesConvention {
-		return
-	}
-	f := snakeCase
-	switch family {
-	case "sqlserver":
-		f = pascalCase
-	case "mongodb":
-		f = camelCase
+// rename sets the target names: those in explicit, keyed by source
+// "table" or "table.column", else in style. A column Options.Add computes
+// already has its target name.
+func rename(style Names, explicit map[string]string, family string, tables []*table) {
+	f := func(s string) string { return s }
+	if style == NamesConvention {
+		switch family {
+		case "sqlserver":
+			f = pascalCase
+		case "mongodb":
+			f = camelCase
+		default:
+			f = snakeCase
+		}
 	}
 	for _, t := range tables {
 		t.to = f(t.name)
+		if n, ok := explicit[t.name]; ok {
+			t.to = n
+		}
 		for _, c := range t.cols {
+			if c.added {
+				continue
+			}
 			c.to = f(c.name)
+			if n, ok := explicit[t.name+"."+c.name]; ok {
+				c.to = n
+			}
 		}
 	}
 }

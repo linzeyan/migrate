@@ -111,7 +111,7 @@ func (e *searchError) Error() string {
 }
 
 func (s *searchStore) prepare(ctx context.Context, src *endpoint, opts Options, tables []*table) error {
-	rename(opts.Names, s.engine, tables)
+	rename(opts.Names, opts.Rename, s.engine, tables)
 	for _, t := range tables {
 		t.to = strings.ToLower(t.out())
 		s.keys[t] = keyIndexes(t)
@@ -386,7 +386,10 @@ func (s *searchStore) addRows(ctx context.Context, b *bulk, t *table, page []any
 		}
 		doc = append(doc[:0], '{')
 		for i, c := range t.cols {
-			if i > 0 {
+			if page[at+i] == nil {
+				continue
+			}
+			if len(doc) > 1 {
 				doc = append(doc, ',')
 			}
 			doc = appendJSONString(doc, c.out())

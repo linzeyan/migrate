@@ -38,6 +38,26 @@ names = "keep"                                # or "convention"
 "users.age" = "smallint"
 "orders.total" = "numeric(12,2)"
 
+# --rename: target names of your choosing; they win over names = "convention"
+[sync.default.rename]
+"users" = "customers"
+"users.fname" = "first_name"
+
+# --columns: copy only these columns (the primary key must be among them)
+[sync.default.columns]
+"users" = ["id", "fname", "email", "created_at"]
+
+# --where: copy only matching rows, in the source's SQL. While following
+# changes, a row that stops matching is deleted from the target.
+[sync.default.where]
+"orders" = "status <> 'draft'"
+
+# --add: columns the source computes for every row, type and expression in
+# the source's SQL
+[sync.default.add]
+"orders.region" = { type = "varchar(10)", expr = "'eu'" }
+"order_items.amount" = { type = "decimal(12,2)", expr = "price * quantity" }
+
 # migrate sync --job reports --once, for example from cron
 [sync.reports]
 source = "sqlserver://reader:${MSSQL_PASSWORD}@mssql.internal:1433?database=erp"

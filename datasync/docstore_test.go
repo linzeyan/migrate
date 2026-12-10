@@ -140,11 +140,9 @@ func openSearchTarget(t *testing.T, name, base string) docTarget {
 		for _, h := range r.Hits.Hits {
 			doc := map[string]any{}
 			for _, c := range tbl.cols {
-				v, ok := h.Source[c.out()]
-				if !ok {
-					t.Fatalf("%s/%s has no field %s", index, h.ID, c.out())
+				if v, ok := h.Source[c.out()]; ok {
+					doc[c.name] = fromSearch(t, c.kind, v)
 				}
-				doc[c.name] = fromSearch(t, c.kind, v)
 			}
 			out[h.ID] = doc
 		}
@@ -237,11 +235,9 @@ func openMongoTarget(t *testing.T, base string) docTarget {
 			}
 			doc := map[string]any{}
 			for _, c := range tbl.cols {
-				v, ok := fields[c.out()]
-				if !ok {
-					t.Fatalf("%s %v has no field %s", tbl.out(), fields["_id"], c.out())
+				if v, ok := fields[c.out()]; ok {
+					doc[c.name] = fromMongo(t, c.kind, v)
 				}
-				doc[c.name] = fromMongo(t, c.kind, v)
 			}
 			out[fmt.Sprint(fields["_id"])] = doc
 		}
@@ -317,7 +313,7 @@ func plainJSON(v any) any {
 func docMismatch(t *testing.T, src testdb.Target, dst docTarget, name string, opts Options) string {
 	t.Helper()
 	tbl, want := readTable(t, src, name)
-	rename(opts.Names, dst.name, []*table{tbl})
+	rename(opts.Names, opts.Rename, dst.name, []*table{tbl})
 	docs := dst.read(t, tbl)
 	if len(docs) != len(want) {
 		return fmt.Sprintf("%s: %d documents, %d source rows", name, len(docs), len(want))
@@ -339,7 +335,15 @@ func docMismatch(t *testing.T, src testdb.Target, dst docTarget, name string, op
 			return fmt.Sprintf("%s: no document for row %s", name, id(w))
 		}
 		for _, c := range tbl.cols {
-			if c.kind == kindJSON && w[c.name] == "null" && g[c.name] == nil {
+			v, present := g[c.name]
+			switch {
+			case w[c.name] == nil && present:
+				return fmt.Sprintf("%s row %s, %s: SQL NULL must leave the field out, document has %s", name, id(w), c.name, show(v))
+			case w[c.name] == nil:
+				continue
+			case !present:
+				return fmt.Sprintf("%s row %s: document has no field %s", name, id(w), c.name)
+			case c.kind == kindJSON && w[c.name] == "null" && v == nil:
 				continue
 			}
 			if !sameValue(c.kind, w[c.name], g[c.name], 0) {

@@ -96,7 +96,7 @@ func newBinlogFeed(ctx context.Context, src *endpoint, opts Options, tables []*t
 	for _, t := range tables {
 		bt := &binlogTable{t: t}
 		for _, k := range t.key {
-			bt.keyIdx = append(bt.keyIdx, indexOf(t.cols, k))
+			bt.keyIdx = append(bt.keyIdx, indexOf(t.sourceCols(), k))
 			bt.keyFix = append(bt.keyFix, binlogKeyFix(k))
 		}
 		f.tables[t.name] = bt
@@ -344,8 +344,8 @@ func (f *binlogFeed) read(ctx context.Context, from, until string, batch int, ap
 			if bt == nil || string(e.Table.Schema) != f.db {
 				break
 			}
-			if int(e.ColumnCount) != len(bt.t.cols) {
-				return fmt.Errorf("%s now has %d columns on the source, not %d; copy it again", bt.t.name, e.ColumnCount, len(bt.t.cols))
+			if int(e.ColumnCount) != len(bt.t.sourceCols()) {
+				return fmt.Errorf("%s now has %d columns on the source, not %d; copy it again", bt.t.name, e.ColumnCount, len(bt.t.sourceCols()))
 			}
 			for _, row := range e.Rows {
 				key := make([]any, len(bt.keyIdx))
