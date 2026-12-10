@@ -63,7 +63,9 @@ type changeBatch struct {
 // recorded position, "" for a new job. cross is how tables were inspected.
 // states says which tables the job has copied, all or part of: their
 // capture (publication, capture instance, triggers) must still be there.
-func newFeed(ctx context.Context, src *endpoint, opts Options, tables []*table, pos string, cross bool, states map[string]state) (feed, error) {
+//
+// reset makes a table's checkpoint say nothing is copied yet.
+func newFeed(ctx context.Context, src *endpoint, opts Options, tables []*table, pos string, cross bool, states map[string]state, reset func(*table) error) (feed, error) {
 	copied := func(t *table) bool { _, ok := states[t.name]; return ok }
 	switch src.family {
 	case "mysql":
@@ -71,7 +73,7 @@ func newFeed(ctx context.Context, src *endpoint, opts Options, tables []*table, 
 	case "postgres":
 		return newPGFeed(ctx, src, opts, tables, pos, cross, copied)
 	case "sqlserver":
-		return newMSFeed(ctx, src, tables, pos, cross, copied)
+		return newMSFeed(ctx, src, tables, pos, cross, copied, reset)
 	case "sqlite":
 		return newSQLiteFeed(ctx, src, tables, pos, cross, copied)
 	}

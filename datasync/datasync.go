@@ -325,7 +325,8 @@ func runOnce(ctx context.Context, opts Options, following bool) error {
 		if !started && len(states) > 0 {
 			return fmt.Errorf("job %s was copied without following changes; run sync drop for it, or pick another job", opts.Job)
 		}
-		if f, err = newFeed(ctx, src, opts, tables, changes.pos, cross, states); err != nil {
+		reset := func(t *table) error { return dst.reset(ctx, t.name) }
+		if f, err = newFeed(ctx, src, opts, tables, changes.pos, cross, states, reset); err != nil {
 			return fmt.Errorf("source: %w", err)
 		}
 		defer func() { _ = f.close() }()

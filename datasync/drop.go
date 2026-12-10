@@ -91,21 +91,22 @@ func release(ctx context.Context, src *endpoint, pos string, tables []string) er
 			if t == MarkerTable {
 				var others int
 				if err := src.conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM cdc.change_tables WHERE LEFT(capture_instance, @p1) = @p2 AND capture_instance <> @p3`,
-					len(StateTable)+1, StateTable+"_", captureName(MarkerTable)).Scan(&others); err != nil {
+					len(StateTable)+1, StateTable+"_", captureName(MarkerTable, 0)).Scan(&others); err != nil {
 					return err
 				}
 				if others > 0 {
 					return nil
 				}
 			}
-			inst := captureName(t)
-			var n int
-			if err := src.conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM cdc.change_tables WHERE capture_instance = @p1`, inst).Scan(&n); err != nil {
-				return err
-			}
-			if n > 0 {
-				if err := exec(`EXEC sys.sp_cdc_disable_table @source_schema = @p1, @source_name = @p2, @capture_instance = @p3`, schemaOf(ctx, src), t, inst); err != nil {
-					return fmt.Errorf("stop capturing %s: %w", t, err)
+			for _, inst := range []string{captureName(t, 0), captureName(t, 1)} {
+				var n int
+				if err := src.conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM cdc.change_tables WHERE capture_instance = @p1`, inst).Scan(&n); err != nil {
+					return err
+				}
+				if n > 0 {
+					if err := exec(`EXEC sys.sp_cdc_disable_table @source_schema = @p1, @source_name = @p2, @capture_instance = @p3`, schemaOf(ctx, src), t, inst); err != nil {
+						return fmt.Errorf("stop capturing %s: %w", t, err)
+					}
 				}
 			}
 		}

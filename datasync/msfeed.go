@@ -25,6 +25,8 @@ type msFeed struct {
 	poll   time.Duration
 	// markerInst is the capture instance of MarkerTable.
 	markerInst string
+	// reset makes a table's checkpoint say nothing is copied yet.
+	reset func(*table) error
 }
 
 // MarkerTable is the table Sync creates in a SQL Server source and
@@ -32,8 +34,8 @@ type msFeed struct {
 // has read the log up to now.
 const MarkerTable = "migrate_sync_marker"
 
-func newMSFeed(ctx context.Context, src *endpoint, tables []*table, pos string, cross bool, copied func(*table) bool) (*msFeed, error) {
-	f := &msFeed{src: src, cross: cross, tables: tables, inst: map[*table]string{}, poll: time.Second}
+func newMSFeed(ctx context.Context, src *endpoint, tables []*table, pos string, cross bool, copied func(*table) bool, reset func(*table) error) (*msFeed, error) {
+	f := &msFeed{src: src, cross: cross, tables: tables, inst: map[*table]string{}, poll: time.Second, reset: reset}
 	if pos != "" {
 		if err := f.enable(ctx, copied); err != nil {
 			return nil, err
@@ -88,7 +90,11 @@ func (f *msFeed) enable(ctx context.Context, copied func(*table) bool) error {
 				}
 			}
 			if len(added) > 0 {
-				return gainedUncaptured(t.name, added)
+				if err := f.recapture(ctx, t); err != nil {
+					return err
+				}
+				t.recopy = true
+				continue
 			}
 		}
 		inst, err := f.capture(ctx, t.name)
@@ -111,22 +117,66 @@ func (f *msFeed) capture(ctx context.Context, table string) (string, error) {
 	if err := f.checkLOBLimit(ctx, table); err != nil {
 		return "", err
 	}
-	if _, err := f.src.conn.ExecContext(ctx, `EXEC sys.sp_cdc_enable_table @source_schema = @p1, @source_name = @p2, @role_name = NULL, @capture_instance = @p3`,
-		schemaOf(ctx, f.src), table, captureName(table)); err != nil {
-		return "", fmt.Errorf("enable change data capture for %s: %w", table, err)
+	if err := f.enableTable(ctx, table, captureName(table, 0)); err != nil {
+		return "", err
 	}
 	return f.instance(ctx, name)
 }
 
+func (f *msFeed) enableTable(ctx context.Context, table, inst string) error {
+	if _, err := f.src.conn.ExecContext(ctx, `EXEC sys.sp_cdc_enable_table @source_schema = @p1, @source_name = @p2, @role_name = NULL, @capture_instance = @p3`,
+		schemaOf(ctx, f.src), table, inst); err != nil {
+		return fmt.Errorf("enable change data capture for %s: %w", table, err)
+	}
+	return nil
+}
+
+// recapture gives t a new capture instance, which captures the columns t
+// has now, and removes the one Sync created before: an instance never
+// captures columns added after it was created. The table's checkpoint is
+// reset first, so it is copied again even if the sync stops right after:
+// the changes still in the old instance are lost with it.
+func (f *msFeed) recapture(ctx context.Context, t *table) error {
+	if err := f.reset(t); err != nil {
+		return err
+	}
+	if err := f.checkLOBLimit(ctx, t.name); err != nil {
+		return err
+	}
+	old, err := f.instance(ctx, quoteIdent("sqlserver", t.name))
+	if err != nil {
+		return err
+	}
+	next := captureName(t.name, 0)
+	if old == next {
+		next = captureName(t.name, 1)
+	}
+	if err := f.enableTable(ctx, t.name, next); err != nil {
+		return err
+	}
+	if old == captureName(t.name, 0) || old == captureName(t.name, 1) {
+		if _, err := f.src.conn.ExecContext(ctx, `EXEC sys.sp_cdc_disable_table @source_schema = @p1, @source_name = @p2, @capture_instance = @p3`,
+			schemaOf(ctx, f.src), t.name, old); err != nil {
+			return fmt.Errorf("stop capturing %s with %s: %w", t.name, old, err)
+		}
+	}
+	f.inst[t] = next
+	return nil
+}
+
 // captureName names the capture instances Sync creates, so that Drop can
-// tell them from ones it found.
-func captureName(table string) string {
-	name := StateTable + "_" + table
-	if len(name) > 100 {
+// tell them from ones it found: n is 0, or 1 for the second instance
+// change data capture allows a table, which recapture alternates with.
+func captureName(table string, n int) string {
+	name, suffix := StateTable+"_"+table, ""
+	if n > 0 {
+		suffix = fmt.Sprintf("#%d", n+1)
+	}
+	if len(name)+len(suffix) > 100 {
 		sum := sha256.Sum256([]byte(table))
 		name = StateTable + "_" + hex.EncodeToString(sum[:16])
 	}
-	return name
+	return name + suffix
 }
 
 func schemaOf(ctx context.Context, e *endpoint) string {
@@ -138,7 +188,7 @@ func schemaOf(ctx context.Context, e *endpoint) string {
 func (f *msFeed) instance(ctx context.Context, name string) (string, error) {
 	var inst sql.NullString
 	err := f.src.conn.QueryRowContext(ctx, `SELECT TOP (1) capture_instance FROM cdc.change_tables
-		WHERE source_object_id = OBJECT_ID(QUOTENAME(SCHEMA_NAME()) + '.' + @p1) ORDER BY create_date`, name).Scan(&inst)
+		WHERE source_object_id = OBJECT_ID(QUOTENAME(SCHEMA_NAME()) + '.' + @p1) ORDER BY create_date DESC`, name).Scan(&inst)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
@@ -230,7 +280,11 @@ func (f *msFeed) read(ctx context.Context, from, until string, batch int, apply 
 		if err := f.src.conn.QueryRowContext(ctx, `SELECT sys.fn_cdc_get_max_lsn()`).Scan(&max); err != nil {
 			return err
 		}
-		if bytes.Compare(max, pos) > 0 && (end == nil || bytes.Compare(pos, end) < 0) {
+		ready, err := f.started(ctx)
+		if err != nil {
+			return err
+		}
+		if ready && bytes.Compare(max, pos) > 0 && (end == nil || bytes.Compare(pos, end) < 0) {
 			var to []byte
 			if err := f.src.conn.QueryRowContext(ctx, `SELECT MAX(start_lsn) FROM (SELECT TOP (@p1) start_lsn FROM cdc.lsn_time_mapping
 				WHERE start_lsn > @p2 AND start_lsn <= @p3 ORDER BY start_lsn) x`, batch, pos, max).Scan(&to); err != nil {
@@ -274,6 +328,21 @@ func (f *msFeed) read(ctx context.Context, from, until string, batch int, apply 
 	}
 }
 
+// started says the capture job has started every table's capture instance:
+// until then an instance has no lowest LSN, and reading it fails.
+func (f *msFeed) started(ctx context.Context) (bool, error) {
+	for _, t := range f.tables {
+		var low []byte
+		if err := f.src.conn.QueryRowContext(ctx, `SELECT sys.fn_cdc_get_min_lsn(@p1)`, f.inst[t]).Scan(&low); err != nil {
+			return false, err
+		}
+		if !slices.ContainsFunc(low, func(b byte) bool { return b != 0 }) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 // checkRetention stops a job whose position the cleanup job has already
 // removed changes after.
 func (f *msFeed) checkRetention(ctx context.Context, pos []byte) error {
@@ -307,14 +376,12 @@ func (f *msFeed) checkDDL(ctx context.Context, from, to []byte) error {
 	}
 	err := reshaped(ctx, f.src, f.cross, f.tables, abbrev(stmt.String))
 	if grew, ok := err.(*schemaChange); ok {
-		return gainedUncaptured(grew.table, grew.added)
+		i := slices.IndexFunc(f.tables, func(t *table) bool { return t.name == grew.table })
+		if err := f.recapture(ctx, f.tables[i]); err != nil {
+			return err
+		}
 	}
 	return err
-}
-
-func gainedUncaptured(table string, added []string) error {
-	return fmt.Errorf("%s gained columns %s on the source, and change data capture does not capture columns added after it was enabled; "+
-		"run sync drop with --source for this job and sync again", table, strings.Join(added, ", "))
 }
 
 // changes adds the keys of t's rows that changed in (from, to].

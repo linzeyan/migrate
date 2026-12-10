@@ -604,9 +604,6 @@ func TestSyncStopsWhenASyncedTableIsRecreated(t *testing.T) {
 // and changes keep flowing.
 func TestSyncAddsColumnsTheSourceGains(t *testing.T) {
 	for i, s := range followers {
-		if s == "sqlserver" {
-			continue // TestSyncStopsWhenSQLServerGainsColumns
-		}
 		d := engines[(i+1)%len(engines)]
 		t.Run(s+"_to_"+d, func(t *testing.T) { syncAddsColumns(t, openSource(t, s), testdb.Open(t, d)) })
 	}
@@ -649,6 +646,11 @@ func syncAddsColumns(t *testing.T, src, dst testdb.Target) {
 	exec(t, src, `UPDATE items SET extra = 'later' WHERE id = 2`)
 	deadline = time.Now().Add(30 * time.Second)
 	for m := mismatch(t, src, dst, "items"); m != ""; m = mismatch(t, src, dst, "items") {
+		select {
+		case err := <-done:
+			t.Fatalf("Sync stopped: %v", err)
+		default:
+		}
 		if time.Now().After(deadline) {
 			t.Fatalf("changes stopped after the column was added: %s", m)
 		}
@@ -660,18 +662,38 @@ func syncAddsColumns(t *testing.T, src, dst testdb.Target) {
 	}
 }
 
-// SQL Server's change data capture does not capture a column added after
-// it was enabled, so Sync stops and says so.
-func TestSyncStopsWhenSQLServerGainsColumns(t *testing.T) {
+// SQL Server's change data capture does not capture a column added after a
+// table's capture instance was created, so the table gets a new one, twice
+// in a row, and changes to the new column keep arriving.
+func TestSQLServerCapturesColumnsAddedWhileStopped(t *testing.T) {
 	src, dst := openSource(t, "sqlserver"), testdb.Open(t, "sqlite")
 	createFollowTables(t, src, 3)
 	opts := syncOpts(src, dst, 10)
 	if err := Sync(context.Background(), opts); err != nil {
 		t.Fatal(err)
 	}
-	exec(t, src, `ALTER TABLE items ADD extra int`, `INSERT INTO items (id, name, extra) VALUES (99, 'x', 1)`)
-	if err := Sync(context.Background(), opts); err == nil || !strings.Contains(err.Error(), "does not capture columns added") {
-		t.Fatalf("got %v, want an error saying change data capture misses the new column", err)
+	for i, col := range []string{"extra", "more"} {
+		exec(t, src, `ALTER TABLE items ADD `+col+` int`, fmt.Sprintf(`INSERT INTO items (id, name, %s) VALUES (%d, 'x', 1)`, col, 90+i))
+		if err := Sync(context.Background(), opts); err != nil {
+			t.Fatal(err)
+		}
+		exec(t, src, `UPDATE items SET `+col+` = 5 WHERE id = 1`)
+		if err := Sync(context.Background(), opts); err != nil {
+			t.Fatal(err)
+		}
+		if m := mismatch(t, src, dst, "items"); m != "" {
+			t.Fatalf("after adding %s: %s", col, m)
+		}
+	}
+	var n int
+	if err := src.DB.QueryRow(`SELECT COUNT(*) FROM cdc.change_tables WHERE source_object_id = OBJECT_ID('items')`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("items has %d capture instances (%v), want one", n, err)
+	}
+	if err := Drop(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	if left := leftovers(t, src); len(left) > 0 {
+		t.Fatalf("drop left %v", left)
 	}
 }
 
