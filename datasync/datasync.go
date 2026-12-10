@@ -629,6 +629,11 @@ func ensureTable(ctx context.Context, dst *endpoint, srcFamily string, t *table,
 		return err
 	}
 	if _, err := dst.conn.ExecContext(ctx, ddl); err != nil {
+		if t == stateTable {
+			if ok, _ := tableExists(ctx, dst, t.name); ok {
+				return nil
+			}
+		}
 		return fmt.Errorf("create %s on the target: %w\n%s", t.out(), err, ddl)
 	}
 	createIndexes(ctx, dst, srcFamily, t, nil, fold)

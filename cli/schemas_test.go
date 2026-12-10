@@ -40,6 +40,16 @@ func twoSchemas(t *testing.T, name string) (testdb.Target, []string) {
 	return first, names
 }
 
+// dropJobs removes, when the test ends, what the jobs of schemas added to
+// the source, such as PostgreSQL's replication slots.
+func dropJobs(t *testing.T, src, dst testdb.Target, schemas []string) {
+	t.Cleanup(func() {
+		if code, _, stderr := runCLI(t, "sync", "drop", "--source", src.URL, "--target", dst.URL, "--schemas", strings.Join(schemas, ",")); code != 0 {
+			t.Errorf("drop: %s", stderr)
+		}
+	})
+}
+
 func notes(t *testing.T, db testdb.Target, table string) []string {
 	t.Helper()
 	rows, err := db.DB.Query(`SELECT note FROM ` + table)
@@ -64,6 +74,7 @@ func TestSyncSeveralSchemas(t *testing.T) {
 		t.Run(name+"_to_sqlite", func(t *testing.T) {
 			src, schemas := twoSchemas(t, name)
 			dst := testdb.Open(t, "sqlite")
+			dropJobs(t, src, dst, schemas)
 			code, out, stderr := runCLI(t, "sync", "--source", src.URL, "--target", dst.URL, "--schemas", strings.Join(schemas, ","), "--once")
 			if code != 0 {
 				t.Fatalf("%d %q", code, stderr)
@@ -111,6 +122,7 @@ func TestFollowSeveralSchemasAtOnce(t *testing.T) {
 	clearEnv(t)
 	src, schemas := twoSchemas(t, "postgres")
 	dst := testdb.Open(t, "sqlite")
+	dropJobs(t, src, dst, schemas)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	g := globals{source: src.URL, target: dst.URL, schemas: strings.Join(schemas, ","), job: "default", batch: 100, names: "keep"}
