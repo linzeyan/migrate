@@ -142,3 +142,44 @@ func TestIndexesIntoMongoDB(t *testing.T) {
 		}
 	})
 }
+
+func TestIndexesReachTargetTablesThatExist(t *testing.T) {
+	for _, d := range engines {
+		t.Run("sqlite_to_"+d, func(t *testing.T) {
+			src, dst := testdb.Open(t, "sqlite"), testdb.Open(t, d)
+			createPeople(t, src)
+			exec(t, dst, `CREATE TABLE people (id int NOT NULL PRIMARY KEY, email varchar(100), team int, nick varchar(50))`,
+				`CREATE UNIQUE INDEX people_email ON people (email)`, `CREATE INDEX people_team_nick ON people (nick)`)
+			opts := Options{Source: src.DB, SourceDialect: src.Dialect, Target: dst.DB, TargetDialect: dst.Dialect, Indexes: true}
+			var notes []string
+			opts.Progress = func(p Progress) {
+				if p.Note != "" {
+					notes = append(notes, p.Note)
+				}
+			}
+			if err := Copy(context.Background(), opts); err != nil {
+				t.Fatal(err)
+			}
+			want := []string{"people_email unique=true email", "people_team_nick unique=false nick"}
+			if got := indexesOf(t, dst, "people"); !slices.Equal(got, want) {
+				t.Fatalf("target indexes %v, want %v", got, want)
+			}
+			if !strings.Contains(strings.Join(notes, "\n"), "people_team_nick is not copied: the target table has an index of that name") {
+				t.Fatalf("notes %q", notes)
+			}
+			drop := `DROP INDEX people_team_nick`
+			switch fam(dst) {
+			case "mysql", "sqlserver":
+				drop += ` ON people`
+			}
+			exec(t, dst, drop)
+			if err := Copy(context.Background(), opts); err != nil {
+				t.Fatal(err)
+			}
+			want[1] = "people_team_nick unique=false team,nick"
+			if got := indexesOf(t, dst, "people"); !slices.Equal(got, want) {
+				t.Fatalf("after the next run, target indexes %v, want %v", got, want)
+			}
+		})
+	}
+}

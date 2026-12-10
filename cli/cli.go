@@ -131,7 +131,7 @@ Commands:
                     --copy-only     copy the tables and exit, without reading
                                     the source's changes
                     --indexes       also create the source's other indexes and
-                                    unique constraints on the tables sync creates
+                                    unique constraints the target tables lack
                   an interrupted run continues where it stopped
   sync status     show how far a job got on --target
   sync check      run every check sync runs before writing (URLs, tables,

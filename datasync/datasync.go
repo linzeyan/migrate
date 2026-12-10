@@ -117,8 +117,9 @@ type Options struct {
 	// row. Only "keep" works on Elasticsearch, OpenSearch and MongoDB.
 	OnDelete map[string]string
 	// Indexes copies the source tables' secondary indexes and unique
-	// constraints on plain columns to the tables sync creates on a SQL
-	// target, and to MongoDB collections. An index that cannot be copied is
+	// constraints on plain columns to the tables of a SQL target, and to
+	// MongoDB collections. A target table that exists gets those it has no
+	// index on the same columns for. An index that cannot be copied is
 	// reported in Progress.Note. A unique index is copied as a plain one on
 	// a table with TargetWhere or OnDelete, which can leave rows the source
 	// no longer has.
@@ -627,7 +628,7 @@ func ensureTable(ctx context.Context, dst *endpoint, srcFamily string, t *table,
 	if _, err := dst.conn.ExecContext(ctx, ddl); err != nil {
 		return fmt.Errorf("create %s on the target: %w\n%s", t.out(), err, ddl)
 	}
-	createIndexes(ctx, dst, srcFamily, t)
+	createIndexes(ctx, dst, srcFamily, t, nil, fold)
 	return nil
 }
 
@@ -677,11 +678,22 @@ func resolveIndexes(t *table) {
 	}
 }
 
-// createIndexes creates on the target the indexes of t that can be copied,
-// noting the ones the target refuses.
-func createIndexes(ctx context.Context, dst *endpoint, srcFamily string, t *table) {
+// createIndexes creates on the target the indexes of t that can be copied
+// and that have, the target table's indexes, does not hold already, noting
+// the ones the target refuses.
+func createIndexes(ctx context.Context, dst *endpoint, srcFamily string, t *table, have []index, fold folding) {
 	for _, ix := range t.indexes {
 		if ix.problem != "" {
+			continue
+		}
+		same := func(h index) bool {
+			return slices.EqualFunc(h.cols, ix.to, func(a, b string) bool { return fold.columns(a) == fold.columns(b) })
+		}
+		if slices.ContainsFunc(have, same) {
+			continue
+		}
+		if slices.ContainsFunc(have, func(h index) bool { return strings.EqualFold(h.name, ix.name) }) {
+			t.notes = append(t.notes, fmt.Sprintf("index %s is not copied: the target table has an index of that name on other columns", ix.name))
 			continue
 		}
 		cols := make([]string, len(ix.to))

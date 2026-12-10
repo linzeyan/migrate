@@ -122,10 +122,17 @@ func (s *sqlStore) createTables(ctx context.Context, tables []*table) error {
 	if s.check {
 		return s.checkTables(tables, existing)
 	}
+	var had []*table
 	for _, t := range tables {
+		if name, _, ok := missingColumns(t, existing, s.fold); ok && len(t.indexes) > 0 {
+			had = append(had, &table{name: name})
+		}
 		if err := ensureTable(ctx, s.dst, s.src, t, existing, s.fold, func() error { return s.reset(ctx, t.name) }); err != nil {
 			return err
 		}
+	}
+	if err := s.addIndexes(ctx, tables, had); err != nil {
+		return err
 	}
 	created, err := inspect(ctx, s.dst.conn, s.dst.family, true)
 	if err != nil {
@@ -134,6 +141,25 @@ func (s *sqlStore) createTables(ctx context.Context, tables []*table) error {
 	for _, t := range tables {
 		if s.writers[t], err = newWriter(s.dst, s.src, t, targetSpecs(t, created, s.fold), s.batch); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// addIndexes creates the indexes of tables that their target tables in had,
+// which existed before this run, do not hold yet.
+func (s *sqlStore) addIndexes(ctx context.Context, tables, had []*table) error {
+	if len(had) == 0 {
+		return nil
+	}
+	if err := inspectIndexes(ctx, s.dst.conn, s.dst.family, had); err != nil {
+		return fmt.Errorf("target: %w", err)
+	}
+	for _, h := range had {
+		for _, t := range tables {
+			if s.fold.tables(t.out()) == s.fold.tables(h.name) {
+				createIndexes(ctx, s.dst, s.src, t, h.indexes, s.fold)
+			}
 		}
 	}
 	return nil
