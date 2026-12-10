@@ -112,7 +112,7 @@ func (e *searchError) Error() string {
 }
 
 func (s *searchStore) prepare(ctx context.Context, src *endpoint, opts Options, tables []*table) error {
-	rename(opts.Names, opts.Rename, s.engine, tables)
+	rename(opts, s.engine, tables)
 	for _, t := range tables {
 		t.to = strings.ToLower(t.out())
 		s.keys[t] = keyIndexes(t)

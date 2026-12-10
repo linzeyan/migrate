@@ -313,7 +313,7 @@ func plainJSON(v any) any {
 func docMismatch(t *testing.T, src testdb.Target, dst docTarget, name string, opts Options) string {
 	t.Helper()
 	tbl, want := readTable(t, src, name)
-	rename(opts.Names, opts.Rename, dst.name, []*table{tbl})
+	rename(opts, dst.name, []*table{tbl})
 	docs := dst.read(t, tbl)
 	if len(docs) != len(want) {
 		return fmt.Sprintf("%s: %d documents, %d source rows", name, len(docs), len(want))

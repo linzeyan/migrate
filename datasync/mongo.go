@@ -62,7 +62,7 @@ func (s *mongoStore) family() string { return "mongodb" }
 func (s *mongoStore) close() error { return s.client.Disconnect(context.Background()) }
 
 func (s *mongoStore) prepare(_ context.Context, _ *endpoint, opts Options, tables []*table) error {
-	rename(opts.Names, opts.Rename, "mongodb", tables)
+	rename(opts, "mongodb", tables)
 	for _, t := range tables {
 		s.keys[t] = keyIndexes(t)
 	}

@@ -292,8 +292,12 @@ overwritten by key). `--tables a,b` picks tables, by name or pattern
 Sync reads the source's current schema and writes to the target's. Pick
 another one in the URL: `?search_path=sales` on PostgreSQL, the database in
 the path on MySQL, and on SQL Server the login's default schema (`ALTER USER
-… WITH DEFAULT_SCHEMA = sales`). For several schemas, give each its own
-`--job`, or its own `[sync.JOB]` in `migrate.toml`.
+… WITH DEFAULT_SCHEMA = sales`). `--schemas sales,hr` syncs several schemas
+of a PostgreSQL or MySQL source at once, each as its own job `JOB/sales`,
+into the schema or database of the same name on a PostgreSQL or MySQL target
+(created when missing), or into tables named `sales_orders` on SQLite,
+Elasticsearch, OpenSearch and MongoDB; every line of output starts with the
+schema. A PostgreSQL source gets a slot for each schema.
 
 `migrate sync status --target …` shows how far a job got:
 

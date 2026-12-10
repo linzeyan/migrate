@@ -59,7 +59,7 @@ func Verify(ctx context.Context, opts Options) ([]TableCheck, error) {
 	if err != nil {
 		return nil, err
 	}
-	rename(opts.Names, opts.Rename, dst.family, tables)
+	rename(opts, dst.family, tables)
 	if problems := applyTypes(dst.family, tables, opts.Types); len(problems) > 0 {
 		return nil, fmt.Errorf("cannot compare:\n  %s", strings.Join(problems, "\n  "))
 	}

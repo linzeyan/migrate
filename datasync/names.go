@@ -112,10 +112,12 @@ func camelCase(s string) string {
 	return string(unicode.ToLower(r)) + p[n:]
 }
 
-// rename sets the target names: those in explicit, keyed by source
-// "table" or "table.column", else in style. A column Options.Add computes
-// already has its target name.
-func rename(style Names, explicit map[string]string, family string, tables []*table) {
+// rename sets the target names: those in Options.Rename, keyed by source
+// "table" or "table.column", else in Options.Names' style, and
+// Options.Prefix before each table's. A column Options.Add computes already
+// has its target name.
+func rename(opts Options, family string, tables []*table) {
+	style, explicit := opts.Names, opts.Rename
 	f := func(s string) string { return s }
 	if style == NamesConvention {
 		switch family {
@@ -132,6 +134,7 @@ func rename(style Names, explicit map[string]string, family string, tables []*ta
 		if n, ok := explicit[t.name]; ok {
 			t.to = n
 		}
+		t.to = opts.Prefix + t.to
 		for _, c := range t.cols {
 			if c.added {
 				continue

@@ -85,6 +85,9 @@ type Options struct {
 	// by source "table" or "table.column": {"users": "app_users",
 	// "users.fname": "first_name"}. It wins over Names.
 	Rename map[string]string
+	// Prefix goes before the target name of every table, to keep apart the
+	// tables of several schemas copied into one database: "sales_".
+	Prefix string
 	// Columns copies only some columns of a table, keyed by source table;
 	// the columns of its primary key must be among them.
 	Columns map[string][]string
