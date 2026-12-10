@@ -72,6 +72,21 @@ type table struct {
 	// lacks are the source's new columns, added instead of refused. recopy
 	// is set by the store that added them: the rows copied before lack them.
 	grow, recopy bool
+	// indexes are the source's secondary indexes, with Options.Indexes.
+	indexes []index
+	// notes are what Progress reports about the table besides its rows,
+	// such as an index that could not be copied.
+	notes []string
+}
+
+// hasUnique says the target gets a unique index of t.
+func (t *table) hasUnique() bool {
+	for _, ix := range t.indexes {
+		if ix.unique && ix.problem == "" {
+			return true
+		}
+	}
+	return false
 }
 
 // targetExpr is a column the target computes when a row is written.

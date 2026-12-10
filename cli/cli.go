@@ -127,6 +127,8 @@ Commands:
                     --once          stop once the target has caught up
                     --copy-only     copy the tables and exit, without reading
                                     the source's changes
+                    --indexes       also create the source's other indexes and
+                                    unique constraints on the tables sync creates
                   an interrupted run continues where it stopped
   sync status     show how far a job got on --target
   sync drop       forget a job's checkpoint so the next sync starts over;
@@ -189,6 +191,7 @@ type globals struct {
 	tables, names        string
 	batch                int
 	once, copyOnly       bool
+	indexes              bool
 	types                map[string]string
 	rename, where        map[string]string
 	targetWhere, onDel   map[string]string
@@ -238,6 +241,7 @@ func run(ctx context.Context, opts Options, args []string, stdout io.Writer) err
 		fset.IntVar(&g.batch, "batch", datasync.DefaultBatch, "")
 		fset.BoolVar(&g.once, "once", false, "")
 		fset.BoolVar(&g.copyOnly, "copy-only", false, "")
+		fset.BoolVar(&g.indexes, "indexes", false, "")
 		fset.StringVar(&g.names, "names", "keep", "")
 		g.types = map[string]string{}
 		fset.Func("type", "", func(s string) error {
@@ -780,9 +784,11 @@ func runSync(ctx context.Context, g globals, rest []string, stdout io.Writer) er
 		Target: target.Target, TargetDialect: target.TargetDialect, TargetURL: target.TargetURL,
 		Tables: splitList(g.tables), Job: g.job, Batch: g.batch, Names: names, Types: g.types, Once: g.once,
 		Rename: g.rename, Columns: g.columns, Where: g.where, Add: g.add,
-		TargetWhere: g.targetWhere, TargetAdd: g.targetAdd, OnDelete: g.onDel,
+		TargetWhere: g.targetWhere, TargetAdd: g.targetAdd, OnDelete: g.onDel, Indexes: g.indexes,
 		Progress: func(p datasync.Progress) {
 			switch {
+			case p.Note != "":
+				fmt.Fprintf(stdout, "%s: %s\n", p.Table, p.Note)
 			case len(p.Added) > 0:
 				fmt.Fprintf(stdout, "%s: the source added columns %s; adding them to the target and copying the table again\n", p.Table, strings.Join(p.Added, ", "))
 			case p.Changes > 0:
@@ -877,6 +883,9 @@ func applyConfig(g *globals, set map[string]bool, path, env string) error {
 	}
 	if !set["copy-only"] {
 		g.copyOnly = g.copyOnly || s.CopyOnly
+	}
+	if !set["indexes"] {
+		g.indexes = g.indexes || s.Indexes
 	}
 	fill(g.types, s.Types)
 	fill(g.rename, s.Rename)

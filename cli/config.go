@@ -32,6 +32,7 @@ type syncSettings struct {
 	Names    string              `toml:"names"`
 	Once     bool                `toml:"once"`
 	CopyOnly bool                `toml:"copy_only"`
+	Indexes  bool                `toml:"indexes"`
 	Types    map[string]string   `toml:"types"`
 	Rename   map[string]string   `toml:"rename"`
 	Columns  map[string][]string `toml:"columns"`

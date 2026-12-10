@@ -7,8 +7,8 @@ import (
 	"fmt"
 	"math/big"
 	"net/url"
-	"strconv"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -97,6 +97,68 @@ func (s *mongoStore) reset(ctx context.Context, tbl string) error {
 	return s.saveState(ctx, tbl, false, nil, 0)
 }
 
+// clearUnique deletes the documents that hold a value of a unique index
+// one of rows is about to take, as the SQL stores do.
+func (s *mongoStore) clearUnique(ctx context.Context, t *table, rows []any) error {
+	per := len(t.cols)
+	for _, ix := range t.indexes {
+		if !ix.unique || ix.problem != "" {
+			continue
+		}
+		var or bson.A
+		for at := 0; at < len(rows); at += per {
+			match := bson.D{}
+			for i, n := range ix.cols {
+				c := t.col(n)
+				v := rows[at+slices.Index(t.cols, c)]
+				if v == nil {
+					match = nil
+					break
+				}
+				x, err := s.value(t, c, v)
+				if err != nil {
+					return err
+				}
+				match = append(match, bson.E{Key: ix.to[i], Value: x})
+			}
+			if match != nil {
+				or = append(or, match)
+			}
+		}
+		if len(or) == 0 {
+			continue
+		}
+		if _, err := s.db.Collection(t.out()).DeleteMany(ctx, bson.D{{Key: "$or", Value: or}}); err != nil {
+			return fmt.Errorf("%s: index %s: %w", t.name, ix.name, err)
+		}
+	}
+	return nil
+}
+
+// createIndexes creates t's indexes that can be copied, noting the ones
+// MongoDB refuses. A unique index only covers documents that have all its
+// fields, as a SQL NULL leaves a field out and a unique index elsewhere
+// holds any number of NULLs.
+func (s *mongoStore) createIndexes(ctx context.Context, t *table) {
+	for _, ix := range t.indexes {
+		if ix.problem != "" {
+			continue
+		}
+		keys, present := bson.D{}, bson.D{}
+		for _, n := range ix.to {
+			keys = append(keys, bson.E{Key: n, Value: 1})
+			present = append(present, bson.E{Key: n, Value: bson.D{{Key: "$exists", Value: true}}})
+		}
+		o := options.Index().SetName(ix.name)
+		if ix.unique {
+			o.SetUnique(true).SetPartialFilterExpression(present)
+		}
+		if _, err := s.db.Collection(t.out()).Indexes().CreateOne(ctx, mongo.IndexModel{Keys: keys, Options: o}); err != nil {
+			t.notes = append(t.notes, fmt.Sprintf("index %s is not copied: MongoDB refused it: %v", ix.name, err))
+		}
+	}
+}
+
 // createTables notes each table's fields and, for a table an earlier run
 // copied with fewer, resets its checkpoint and sets t.recopy.
 func (s *mongoStore) createTables(ctx context.Context, tables []*table) error {
@@ -106,6 +168,7 @@ func (s *mongoStore) createTables(ctx context.Context, tables []*table) error {
 			names = append(names, c.out())
 		}
 		s.fields[t.name] = names
+		s.createIndexes(ctx, t)
 		if !t.grow {
 			continue
 		}
@@ -297,6 +360,9 @@ func (s *mongoStore) writeChanges(ctx context.Context, work []tableChanges, pos 
 			if _, err := s.db.Collection(wk.t.out()).DeleteMany(ctx, bson.D{}); err != nil {
 				return fmt.Errorf("%s: %w", wk.t.name, err)
 			}
+		}
+		if err := s.clearUnique(ctx, wk.t, wk.rows); err != nil {
+			return err
 		}
 		var models []mongo.WriteModel
 		for _, key := range wk.gone {

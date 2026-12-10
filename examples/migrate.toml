@@ -32,6 +32,7 @@ target = "postgres://app:${DB_PASSWORD}@localhost:5432/shop_copy"
 tables = ["users", "orders", "order_items"]   # default: every table with a primary key
 batch = 1000                                  # rows per page
 names = "keep"                                # or "convention"
+indexes = true                                # also create the other indexes
 
 # --type users.age=smallint, one line per column
 [sync.default.types]

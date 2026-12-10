@@ -309,8 +309,13 @@ run `sync drop`, or sync it under another `--job`.
 
 Every table needs a primary key, and the copy refuses to start — listing every
 problem — when one has none or uses a type it cannot carry (PostgreSQL ranges,
-geometry types). Only the primary key is created on the target: other
-indexes, foreign keys, defaults and checks are not copied. Where a target
+geometry types). Only the primary key is created on the target, unless
+`--indexes` also creates the other indexes and unique constraints on plain
+columns with the tables sync creates (and on MongoDB collections); one with an
+expression, a condition or included columns, or one the target refuses, is
+reported and skipped. Rows that trade unique values while sync follows them
+are written without the target refusing them. Foreign keys, defaults and
+checks are not copied. Where a target
 cannot hold a value the copy stops with an error instead of changing it:
 
 - NaN and infinity exist only in PostgreSQL (SQLite holds infinity).

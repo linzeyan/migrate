@@ -154,6 +154,11 @@ func (s *sqlStore) writeChanges(ctx context.Context, work []tableChanges, pos st
 					return fmt.Errorf("%s: %w", wk.t.name, err)
 				}
 			}
+			if wk.t.hasUnique() {
+				if err := w.clearUnique(ctx, tx, wk.rows); err != nil {
+					return fmt.Errorf("%s: %w", wk.t.name, err)
+				}
+			}
 			if err := w.delete(ctx, tx, wk.gone); err != nil {
 				return fmt.Errorf("%s: %w", wk.t.name, err)
 			}

@@ -3,6 +3,7 @@ package datasync
 import (
 	"context"
 	"database/sql"
+	"slices"
 	"strings"
 )
 
@@ -212,4 +213,109 @@ func queryStrings(ctx context.Context, conn *sql.Conn, q string, args ...any) ([
 		out = append(out, s)
 	}
 	return out, closeRows(rows)
+}
+
+// index is a secondary index of a source table, by its key columns.
+type index struct {
+	name   string
+	unique bool
+	cols   []string
+	// to are the columns on the target, set when the index can be copied.
+	to []string
+	// problem says why the index cannot be copied, such as an expression
+	// or a condition in it.
+	problem string
+}
+
+// inspectIndexes reads the secondary indexes of tables, unique constraints
+// included, into t.indexes.
+func inspectIndexes(ctx context.Context, conn *sql.Conn, family string, tables []*table) error {
+	byName := map[string]*table{}
+	for _, t := range tables {
+		byName[t.name] = t
+	}
+	var q string
+	switch family {
+	case "postgres":
+		q = `
+SELECT c.relname, i.relname, ix.indisunique, ix.indexprs IS NOT NULL OR ix.indpred IS NOT NULL OR ix.indnkeyatts < ix.indnatts,
+       COALESCE((SELECT string_agg(a.attname, chr(1) ORDER BY k.ord) FROM unnest(ix.indkey) WITH ORDINALITY k(attnum, ord)
+                 JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum WHERE k.ord <= ix.indnkeyatts), '')
+FROM pg_index ix
+JOIN pg_class i ON i.oid = ix.indexrelid
+JOIN pg_class c ON c.oid = ix.indrelid
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = current_schema() AND NOT ix.indisprimary
+ORDER BY c.relname, i.relname`
+	case "mysql":
+		q = `
+SELECT table_name, index_name, MAX(non_unique) = 0, MAX(column_name IS NULL OR sub_part IS NOT NULL) = 1,
+       GROUP_CONCAT(COALESCE(column_name, '') ORDER BY seq_in_index SEPARATOR '` + "\x01" + `')
+FROM information_schema.statistics
+WHERE table_schema = DATABASE() AND index_name <> 'PRIMARY'
+GROUP BY table_name, index_name
+ORDER BY table_name, index_name`
+	case "sqlserver":
+		q = `
+SELECT t.name, i.name, i.is_unique, CAST(i.has_filter AS bit),
+       STRING_AGG(c.name, CHAR(1)) WITHIN GROUP (ORDER BY ic.key_ordinal)
+FROM sys.indexes i
+JOIN sys.tables t ON t.object_id = i.object_id
+JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.is_included_column = 0
+JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+WHERE t.schema_id = SCHEMA_ID() AND i.is_primary_key = 0 AND i.type IN (1, 2)
+GROUP BY t.name, i.name, i.is_unique, i.has_filter
+ORDER BY t.name, i.name`
+	default:
+		for _, t := range tables {
+			rows, err := conn.QueryContext(ctx, `SELECT l.name, l."unique", l.partial,
+       COALESCE((SELECT group_concat(COALESCE(name, ''), char(1)) FROM (SELECT name FROM pragma_index_info(l.name) ORDER BY seqno)), '')
+FROM pragma_index_list(?) l WHERE l.origin <> 'pk' ORDER BY l.name`, t.name)
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				var ix index
+				var partial bool
+				var cols string
+				if err := rows.Scan(&ix.name, &ix.unique, &partial, &cols); err != nil {
+					rows.Close()
+					return err
+				}
+				t.indexes = append(t.indexes, newIndex(ix, partial, cols))
+			}
+			if err := closeRows(rows); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	rows, err := conn.QueryContext(ctx, q)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var tbl, cols string
+		var ix index
+		var other bool
+		if err := rows.Scan(&tbl, &ix.name, &ix.unique, &other, &cols); err != nil {
+			rows.Close()
+			return err
+		}
+		if t := byName[tbl]; t != nil {
+			t.indexes = append(t.indexes, newIndex(ix, other, cols))
+		}
+	}
+	return closeRows(rows)
+}
+
+// newIndex completes ix from its key columns, separated by \x01, an empty
+// name standing for an expression; other says the index has an expression,
+// a condition, included columns or a prefix length.
+func newIndex(ix index, other bool, cols string) index {
+	ix.cols = strings.Split(cols, "\x01")
+	if other || slices.Contains(ix.cols, "") {
+		ix.problem = "it has an expression, a condition, included columns or a prefix length"
+	}
+	return ix
 }

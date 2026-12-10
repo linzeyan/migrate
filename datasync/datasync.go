@@ -109,6 +109,13 @@ type Options struct {
 	// default deletes it. A TRUNCATE on the source does the same to every
 	// row. Only "keep" works on Elasticsearch, OpenSearch and MongoDB.
 	OnDelete map[string]string
+	// Indexes copies the source tables' secondary indexes and unique
+	// constraints on plain columns to the tables sync creates on a SQL
+	// target, and to MongoDB collections. An index that cannot be copied is
+	// reported in Progress.Note. A unique index is copied as a plain one on
+	// a table with TargetWhere or OnDelete, which can leave rows the source
+	// no longer has.
+	Indexes bool
 	// Progress, when set, is called after every committed page, once for
 	// each table that was already complete, and, in Sync, for every table
 	// a committed batch of changes touched.
@@ -148,6 +155,9 @@ type Progress struct {
 	// Added names the columns the table gained on the source while Sync
 	// followed it; Sync adds them to the target and copies the table again.
 	Added []string
+	// Note is something to know about the table, such as an index that
+	// was not copied.
+	Note string
 }
 
 var stateTable = &table{name: StateTable}
@@ -274,6 +284,14 @@ func runOnce(ctx context.Context, opts Options, following bool) error {
 	if err := applyRules(ctx, src, tables, opts); err != nil {
 		return err
 	}
+	if opts.Indexes {
+		if err := inspectIndexes(ctx, src.conn, src.family, tables); err != nil {
+			return fmt.Errorf("source: %w", err)
+		}
+		for _, t := range tables {
+			resolveIndexes(t)
+		}
+	}
 	if err := dst.prepare(ctx, src, opts, tables); err != nil {
 		return err
 	}
@@ -309,6 +327,11 @@ func runOnce(ctx context.Context, opts Options, following bool) error {
 	for _, t := range tables {
 		if t.recopy {
 			states[t.name] = state{}
+		}
+		if opts.Progress != nil {
+			for _, n := range t.notes {
+				opts.Progress(Progress{Table: t.name, Note: n})
+			}
 		}
 	}
 	for _, t := range tables {
@@ -556,7 +579,67 @@ func ensureTable(ctx context.Context, dst *endpoint, srcFamily string, t *table,
 	if _, err := dst.conn.ExecContext(ctx, ddl); err != nil {
 		return fmt.Errorf("create %s on the target: %w\n%s", t.out(), err, ddl)
 	}
+	createIndexes(ctx, dst, srcFamily, t)
 	return nil
+}
+
+// resolveIndexes names the target columns of t's indexes, or says why an
+// index cannot be copied.
+func resolveIndexes(t *table) {
+	for i := range t.indexes {
+		ix := &t.indexes[i]
+		for _, n := range ix.cols {
+			c := t.col(n)
+			if ix.problem == "" && (c == nil || c.added) {
+				ix.problem = "its column " + n + " is not copied"
+			}
+			if c != nil {
+				ix.to = append(ix.to, c.out())
+			}
+		}
+		if ix.problem == "" && ix.unique && (t.targetWhere != "" || t.onDelete != "") {
+			ix.unique = false
+			t.notes = append(t.notes, fmt.Sprintf("unique index %s is copied as a plain index: --target-where and --on-delete can leave rows the source no longer has", ix.name))
+		}
+		if ix.problem != "" {
+			t.notes = append(t.notes, fmt.Sprintf("index %s is not copied: %s", ix.name, ix.problem))
+		}
+	}
+}
+
+// createIndexes creates on the target the indexes of t that can be copied,
+// noting the ones the target refuses.
+func createIndexes(ctx context.Context, dst *endpoint, srcFamily string, t *table) {
+	for _, ix := range t.indexes {
+		if ix.problem != "" {
+			continue
+		}
+		cols := make([]string, len(ix.to))
+		for i, n := range ix.to {
+			cols[i] = quoteIdent(dst.family, n)
+		}
+		q := "CREATE INDEX "
+		if ix.unique {
+			q = "CREATE UNIQUE INDEX "
+		}
+		q += quoteIdent(dst.family, ix.name) + " ON " + quoteIdent(dst.family, t.out()) + " (" + strings.Join(cols, ", ") + ")"
+		if ix.unique && dst.family == "sqlserver" && srcFamily != "sqlserver" {
+			// SQL Server lets a unique index hold one NULL; elsewhere it
+			// holds any number.
+			var notNull []string
+			for _, n := range ix.cols {
+				if c := t.col(n); c.nullable {
+					notNull = append(notNull, quoteIdent(dst.family, c.out())+" IS NOT NULL")
+				}
+			}
+			if len(notNull) > 0 {
+				q += " WHERE " + strings.Join(notNull, " AND ")
+			}
+		}
+		if _, err := dst.conn.ExecContext(ctx, q); err != nil {
+			t.notes = append(t.notes, fmt.Sprintf("index %s is not copied: the target refused it: %v", ix.name, err))
+		}
+	}
 }
 
 // addColumns adds to the target table the columns of t named missing, which
@@ -860,6 +943,33 @@ func (w *writer) delete(ctx context.Context, tx *sql.Tx, keys [][]any) error {
 	return w.byKeys(ctx, tx, keys, "UPDATE "+quoteIdent(w.dst.family, w.t.out())+" SET "+w.t.onDelete)
 }
 
+// clearUnique deletes the target's rows that hold a value of a unique
+// index one of rows is about to take: a source row whose change comes
+// later in the log gave it up, so that change rewrites the row.
+func (w *writer) clearUnique(ctx context.Context, tx *sql.Tx, rows []any) error {
+	per := len(w.t.cols)
+	for _, ix := range w.t.indexes {
+		if !ix.unique || ix.problem != "" {
+			continue
+		}
+		idx := make([]int, len(ix.cols))
+		for i, n := range ix.cols {
+			idx[i] = slices.Index(w.t.cols, w.t.col(n))
+		}
+		var vals [][]any
+		for at := 0; at < len(rows); at += per {
+			v := rowKey(idx, rows, at)
+			if !slices.Contains(v, nil) {
+				vals = append(vals, v)
+			}
+		}
+		if err := w.byColumns(ctx, tx, idx, vals, "DELETE FROM "+quoteIdent(w.dst.family, w.t.out())); err != nil {
+			return fmt.Errorf("index %s: %w", ix.name, err)
+		}
+	}
+	return nil
+}
+
 // empty does to every row what delete does to some, for a TRUNCATE.
 func (w *writer) empty(ctx context.Context, tx *sql.Tx) error {
 	q := "DELETE FROM " + quoteIdent(w.dst.family, w.t.out())
@@ -880,10 +990,11 @@ func (w *writer) empty(ctx context.Context, tx *sql.Tx) error {
 // byKeys runs stmt, an UPDATE or DELETE, on the rows with these canonical
 // primary keys that match Options.TargetWhere.
 func (w *writer) byKeys(ctx context.Context, tx *sql.Tx, keys [][]any, stmt string) error {
-	idx := make([]int, len(w.t.key))
-	for i, k := range w.t.key {
-		idx[i] = slices.Index(w.t.cols, k)
-	}
+	return w.byColumns(ctx, tx, keyIndexes(w.t), keys, stmt)
+}
+
+// byColumns is byKeys for the columns of t.cols at idx.
+func (w *writer) byColumns(ctx context.Context, tx *sql.Tx, idx []int, keys [][]any, stmt string) error {
 	per := min(500, maxParams(w.dst.family)/len(idx))
 	for len(keys) > 0 {
 		chunk := keys[:min(per, len(keys))]
