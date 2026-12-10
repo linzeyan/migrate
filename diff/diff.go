@@ -9,9 +9,8 @@
 // drops its own scratch schemas there and leaves the rest alone. SQLite needs
 // no dev database: temporary files are used.
 //
-// PostgreSQL, MySQL/MariaDB and SQLite are supported, through the Apache-2.0
-// Atlas engine (ariga.io/atlas). SQL Server is not: Atlas's open-source
-// module has no SQL Server driver.
+// PostgreSQL, CockroachDB, MySQL, MariaDB, TiDB and SQLite are supported.
+// SQL Server is not.
 //
 //	plan, err := diff.Generate(ctx, diff.Options{
 //		Dialect:    migrate.Postgres,
@@ -33,17 +32,11 @@ import (
 	"slices"
 	"strings"
 
-	atlasmigrate "ariga.io/atlas/sql/migrate"
-	"ariga.io/atlas/sql/mysql"
-	"ariga.io/atlas/sql/postgres"
-	"ariga.io/atlas/sql/schema"
-	"ariga.io/atlas/sql/sqlite"
 	"github.com/linzeyan/migrate"
 	_ "modernc.org/sqlite"
 )
 
-// ErrUnsupported is returned for dialects diff cannot handle: SQL Server,
-// which Atlas's open-source module has no driver for.
+// ErrUnsupported is returned for dialects diff cannot handle: SQL Server.
 var ErrUnsupported = errors.New("schema diff does not support SQL Server")
 
 // Options configures Generate.
@@ -78,7 +71,7 @@ type Plan struct {
 	// Up moves the current schema to the desired one; Down moves it back.
 	Up, Down []string
 	// NoTransaction is set when the statements cannot run inside a
-	// transaction (Atlas says so for some SQLite table rebuilds).
+	// transaction: SQLite table rebuilds turn foreign keys off around them.
 	NoTransaction bool
 	// Warnings name objects diff cannot compare (views, functions,
 	// procedures, triggers, events) that exist on only one side. Their
@@ -113,25 +106,18 @@ func Generate(ctx context.Context, opts Options, target Target) (*Plan, error) {
 	if err != nil {
 		return nil, fmt.Errorf("desired schema: %w", err)
 	}
-	desired.schema.Name = current.schema.Name
 	warnings := onlyOnOneSide(current.others, desired.others)
 
-	up, upTx, err := e.plan(ctx, current.schema, desired.schema)
-	if err != nil {
-		return nil, err
-	}
+	up, upTx := e.plan(current.schema, desired.schema)
 	if len(up) == 0 {
 		return &Plan{Warnings: warnings}, nil
 	}
-	down, downTx, err := e.plan(ctx, desired.schema, current.schema)
-	if err != nil {
-		return nil, err
-	}
+	down, downTx := e.plan(desired.schema, current.schema)
 	return &Plan{Up: up, Down: down, NoTransaction: !upTx || !downTx, Warnings: warnings}, nil
 }
 
 type snapshot struct {
-	schema *schema.Schema
+	schema *schemaModel
 	others []string
 }
 
@@ -317,29 +303,23 @@ func (e *engine) close() {
 	}
 }
 
-func (e *engine) driver(q schema.ExecQuerier) (atlasmigrate.Driver, error) {
+func (e *engine) inspectSchema(ctx context.Context, conn *sql.Conn, name string) (*snapshot, error) {
+	var s *schemaModel
+	var err error
 	switch e.family {
 	case "postgres":
-		return postgres.Open(q)
+		s, err = inspectPostgres(ctx, conn, name)
 	case "mysql":
-		return mysql.Open(q)
+		s, err = inspectMySQL(ctx, conn, name, e.dialect == migrate.TiDB)
 	default:
-		return sqlite.Open(q)
+		s, err = inspectSQLite(ctx, conn)
 	}
-}
-
-func (e *engine) inspectSchema(ctx context.Context, conn *sql.Conn, name string) (*snapshot, error) {
-	drv, err := e.driver(conn)
 	if err != nil {
 		return nil, err
 	}
-	exclude := []string{e.table}
+	delete(s.tables, e.table)
 	if e.dialect == migrate.CockroachDB {
-		exclude = append(exclude, e.table+"_lock")
-	}
-	s, err := drv.InspectSchema(ctx, name, &schema.InspectOptions{Exclude: exclude})
-	if err != nil {
-		return nil, err
+		delete(s.tables, e.table+"_lock")
 	}
 	others, err := e.others(ctx, conn, name)
 	if err != nil {
@@ -400,64 +380,12 @@ func (e *engine) scratchSQLite(ctx context.Context, fill func(context.Context, *
 	return e.inspectSchema(ctx, conn, "main")
 }
 
-func (e *engine) plan(ctx context.Context, from, to *schema.Schema) ([]string, bool, error) {
-	var drv atlasmigrate.Driver
-	var err error
-	if e.family == "sqlite" {
-		db, oerr := sql.Open("sqlite", filepath.Join(e.tmpDir, "plan.db"))
-		if oerr != nil {
-			return nil, false, oerr
-		}
-		defer db.Close()
-		drv, err = e.driver(db)
-	} else {
-		drv, err = e.driver(e.dev)
+func (e *engine) plan(from, to *schemaModel) ([]string, bool) {
+	switch e.family {
+	case "postgres":
+		return planTables(pgDDL{crdb: e.dialect == migrate.CockroachDB}, from, to), true
+	case "mysql":
+		return planTables(myDDL{}, from, to), true
 	}
-	if err != nil {
-		return nil, false, err
-	}
-	changes, err := drv.SchemaDiff(from, to)
-	if err != nil {
-		return nil, false, fmt.Errorf("diff: %w", err)
-	}
-	changes = slices.DeleteFunc(changes, func(c schema.Change) bool {
-		_, ok := c.(*schema.ModifySchema)
-		return ok
-	})
-	if len(changes) == 0 {
-		return nil, true, nil
-	}
-	if e.dialect == migrate.CockroachDB {
-		for _, c := range changes {
-			if mt, ok := c.(*schema.ModifyTable); ok {
-				slices.SortStableFunc(mt.Changes, func(a, b schema.Change) int {
-					_, aCol := a.(*schema.AddColumn)
-					_, bCol := b.(*schema.AddColumn)
-					switch {
-					case aCol && !bCol:
-						return -1
-					case bCol && !aCol:
-						return 1
-					}
-					return 0
-				})
-			}
-		}
-	}
-	p, err := drv.PlanChanges(ctx, "", changes, func(o *atlasmigrate.PlanOptions) {
-		q := ""
-		o.SchemaQualifier = &q
-	})
-	if err != nil {
-		return nil, false, fmt.Errorf("plan: %w", err)
-	}
-	out := make([]string, 0, len(p.Changes))
-	for _, c := range p.Changes {
-		cmd := c.Cmd
-		if e.dialect == migrate.CockroachDB {
-			cmd = strings.ReplaceAll(cmd, " NO INHERIT", "")
-		}
-		out = append(out, cmd)
-	}
-	return out, p.Transactional, nil
+	return planSQLite(from, to)
 }

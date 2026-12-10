@@ -12,8 +12,7 @@ a schema diff — and has no "dirty" state to clean up by hand.
 | `migrate diff` | ✓ | ✓ | ✓ | ✓ | — ² | ✓ |
 
 ¹ These engines commit DDL implicitly; the error says which statements may
-already be applied. ² The diff engine (Atlas, open-source edition) has no
-SQL Server driver. ³ CockroachDB commits the transaction before DDL by
+already be applied. ² `migrate diff` does not support SQL Server yet. ³ CockroachDB commits the transaction before DDL by
 default; add `autocommit_before_ddl=false` to the URL to roll DDL back as
 well.
 
@@ -218,12 +217,20 @@ migrate diff add_posts --to postgres://localhost:5432/app_dev --dev-url postgres
 
 ```sql
 -- +migrate Up
-ALTER TABLE "users" ADD COLUMN "email" text NOT NULL, ADD CONSTRAINT "users_email_key" UNIQUE ("email");
-CREATE TABLE "posts" ("id" bigserial NOT NULL, "user_id" bigint NOT NULL, PRIMARY KEY ("id"), CONSTRAINT "posts_user_id_fkey" FOREIGN KEY ("user_id") REFERENCES "users" ("id") ON UPDATE NO ACTION ON DELETE NO ACTION);
+CREATE TABLE "posts" (
+  "id" bigserial NOT NULL,
+  "user_id" bigint NOT NULL,
+  PRIMARY KEY ("id")
+);
+ALTER TABLE "users" ADD COLUMN "email" text NOT NULL;
+ALTER TABLE "users" ADD CONSTRAINT "users_email_key" UNIQUE (email);
+ALTER TABLE "posts" ADD CONSTRAINT "posts_user_id_fkey" FOREIGN KEY (user_id) REFERENCES users(id);
 
 -- +migrate Down
-ALTER TABLE "users" DROP COLUMN "email";
+ALTER TABLE "posts" DROP CONSTRAINT "posts_user_id_fkey";
+ALTER TABLE "users" DROP CONSTRAINT "users_email_key";
 DROP TABLE "posts";
+ALTER TABLE "users" DROP COLUMN "email";
 ```
 
 `--dev-url` (or `$DEV_DATABASE_URL`) is a database of the same engine and
@@ -232,7 +239,11 @@ and drops; a throwaway container is ideal. SQLite needs none. Review the file
 before you commit it: a diff knows structure, not intent — a renamed column
 shows up as drop and add.
 
-Only tables, columns, indexes, keys and checks are compared. Views,
+Only tables, columns, indexes, keys and checks are compared. On SQLite any
+table change other than an index is a rebuild (create a copy from the desired
+`CREATE TABLE`, copy the rows, swap), run with foreign keys off and outside a
+transaction; column collations and conflict clauses are carried over but not
+compared. Views,
 functions, procedures, triggers and events that exist on one side only are
 printed as warnings for you to write by hand; when they exist on both sides
 their definitions are not compared.
