@@ -89,7 +89,9 @@ Commands:
                                     elasticsearch://, opensearch://, mongodb://
                                     (one index or collection per table, never
                                     synced back)
-                    --tables a,b    default every table with a primary key
+                    --tables a,b    default every table with a primary key;
+                                    patterns such as 'order_*' work too
+                    --exclude a,b   leave out these tables or patterns
                     --job NAME      checkpoint name; default "default"
                     --batch N       rows per page; default 1000
                     --type T.C=TYPE give column C of table T this target type,
@@ -189,6 +191,7 @@ type globals struct {
 	dialect              string
 	source, target, job  string
 	tables, names        string
+	exclude              string
 	batch                int
 	once, copyOnly       bool
 	indexes              bool
@@ -237,6 +240,7 @@ func run(ctx context.Context, opts Options, args []string, stdout io.Writer) err
 		fset.StringVar(&g.source, "source", "", "")
 		fset.StringVar(&g.target, "target", "", "")
 		fset.StringVar(&g.tables, "tables", "", "")
+		fset.StringVar(&g.exclude, "exclude", "", "")
 		fset.StringVar(&g.job, "job", datasync.DefaultJob, "")
 		fset.IntVar(&g.batch, "batch", datasync.DefaultBatch, "")
 		fset.BoolVar(&g.once, "once", false, "")
@@ -782,7 +786,7 @@ func runSync(ctx context.Context, g globals, rest []string, stdout io.Writer) er
 	opts := datasync.Options{
 		Source: src, SourceDialect: srcDialect, SourceURL: g.source,
 		Target: target.Target, TargetDialect: target.TargetDialect, TargetURL: target.TargetURL,
-		Tables: splitList(g.tables), Job: g.job, Batch: g.batch, Names: names, Types: g.types, Once: g.once,
+		Tables: splitList(g.tables), Exclude: splitList(g.exclude), Job: g.job, Batch: g.batch, Names: names, Types: g.types, Once: g.once,
 		Rename: g.rename, Columns: g.columns, Where: g.where, Add: g.add,
 		TargetWhere: g.targetWhere, TargetAdd: g.targetAdd, OnDelete: g.onDel, Indexes: g.indexes,
 		Progress: func(p datasync.Progress) {
@@ -874,6 +878,7 @@ func applyConfig(g *globals, set map[string]bool, path, env string) error {
 	str("source", &g.source, "SYNC_SOURCE_URL", s.Source)
 	str("target", &g.target, "SYNC_TARGET_URL", s.Target)
 	str("tables", &g.tables, "", strings.Join(s.Tables, ","))
+	str("exclude", &g.exclude, "", strings.Join(s.Exclude, ","))
 	str("names", &g.names, "", s.Names)
 	if !set["batch"] && s.Batch > 0 {
 		g.batch = s.Batch

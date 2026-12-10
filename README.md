@@ -281,8 +281,15 @@ changes is committed together with the position it reached. Kill it, lose the
 connection or press Ctrl-C, and the same command continues from the last
 commit; a finished table is not copied again. `migrate sync drop` forgets the
 checkpoint so the next run starts over (rows already copied stay and are
-overwritten by key). `--tables a,b` picks tables; `--job NAME` keeps several
-syncs apart on one target. `migrate sync status --target …` shows how far a
+overwritten by key). `--tables a,b` picks tables, by name or pattern
+(`--tables 'order_*'`), and `--exclude audit_log,tmp_*` leaves some out;
+`--job NAME` keeps several syncs apart on one target.
+
+Sync reads the source's current schema and writes to the target's. Pick
+another one in the URL: `?search_path=sales` on PostgreSQL, the database in
+the path on MySQL, and on SQL Server the login's default schema (`ALTER USER
+… WITH DEFAULT_SCHEMA = sales`). For several schemas, give each its own
+`--job`, or its own `[sync.JOB]` in `migrate.toml`. `migrate sync status --target …` shows how far a
 job got:
 
 ```text

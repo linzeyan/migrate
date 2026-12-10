@@ -29,7 +29,8 @@ database = "postgres://app:${STAGING_DB_PASSWORD}@staging.internal:5432/app"
 [sync.default]
 source = "mysql://repl:${SOURCE_PASSWORD}@mysql.internal:3306/shop"
 target = "postgres://app:${DB_PASSWORD}@localhost:5432/shop_copy"
-tables = ["users", "orders", "order_items"]   # default: every table with a primary key
+tables = ["users", "order*"]                  # names or patterns; default: every table with a primary key
+exclude = ["*_archive"]                       # leave these out
 batch = 1000                                  # rows per page
 names = "keep"                                # or "convention"
 indexes = true                                # also create the other indexes

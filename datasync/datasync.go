@@ -29,6 +29,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path"
 	"slices"
 	"strings"
 	"time"
@@ -55,9 +56,15 @@ type Options struct {
 	// Target: elasticsearch://, opensearch://, mongodb:// or mongodb+srv://
 	// (see IsDocumentURL). Changes only flow from the source to it.
 	TargetURL string
-	// Tables to copy; every table of the source's current schema when
-	// empty, except migrate's own history and lock tables and StateTable.
+	// Tables to copy, by name or by a pattern such as "order_*" (see
+	// path.Match); every table of the source's current schema when empty,
+	// except migrate's own history and lock tables and StateTable. The
+	// current schema is the one the source's URL picks: search_path on
+	// PostgreSQL, the database on MySQL, the user's default schema on SQL
+	// Server.
 	Tables []string
+	// Exclude leaves out the tables these names or patterns match.
+	Exclude []string
 	// Job names the checkpoint, so one target can receive several copies;
 	// DefaultJob when empty.
 	Job string
@@ -277,7 +284,7 @@ func runOnce(ctx context.Context, opts Options, following bool) error {
 	if err != nil {
 		return fmt.Errorf("source: %w", err)
 	}
-	tables, err := selectTables(all, opts.Tables, src.family)
+	tables, err := selectTables(all, opts.Tables, opts.Exclude, src.family)
 	if err != nil {
 		return err
 	}
@@ -352,25 +359,50 @@ func runOnce(ctx context.Context, opts Options, following bool) error {
 	return follow(ctx, src, dst, f, opts, changes)
 }
 
-func selectTables(all []*table, names []string, srcFamily string) ([]*table, error) {
+func selectTables(all []*table, names, exclude []string, srcFamily string) ([]*table, error) {
 	skip := []string{migrate.DefaultTable, migrate.DefaultTable + "_lock", StateTable, MarkerTable}
+	own := func(t *table) bool { return slices.Contains(skip, t.name) || strings.HasPrefix(t.name, StateTable+"_") }
 	var out []*table
 	if len(names) == 0 {
 		for _, t := range all {
-			if !slices.Contains(skip, t.name) && !strings.HasPrefix(t.name, StateTable+"_") {
+			if !own(t) {
 				out = append(out, t)
 			}
 		}
-	} else {
-		for _, n := range names {
-			i := slices.IndexFunc(all, func(t *table) bool { return t.name == n })
-			if i < 0 {
-				return nil, fmt.Errorf("source has no table %q", n)
-			}
-			out = append(out, all[i])
-		}
 	}
 	var problems []string
+	for _, n := range names {
+		if _, err := path.Match(n, ""); err != nil {
+			problems = append(problems, fmt.Sprintf("--tables %q: %v", n, err))
+			continue
+		}
+		found := false
+		for _, t := range all {
+			if ok, _ := path.Match(n, t.name); ok && (n == t.name || !own(t)) {
+				found = true
+				if !slices.Contains(out, t) {
+					out = append(out, t)
+				}
+			}
+		}
+		if !found {
+			problems = append(problems, fmt.Sprintf("source has no table %q", n))
+		}
+	}
+	for _, n := range exclude {
+		if _, err := path.Match(n, ""); err != nil {
+			problems = append(problems, fmt.Sprintf("--exclude %q: %v", n, err))
+			continue
+		}
+		before := len(out)
+		out = slices.DeleteFunc(out, func(t *table) bool { ok, _ := path.Match(n, t.name); return ok })
+		if len(out) == before {
+			problems = append(problems, fmt.Sprintf("--exclude %q matches none of the tables being copied", n))
+		}
+	}
+	if len(problems) > 0 {
+		return nil, fmt.Errorf("cannot copy:\n  %s", strings.Join(problems, "\n  "))
+	}
 	for _, t := range out {
 		if len(t.key) == 0 {
 			problems = append(problems, t.name+": no primary key")

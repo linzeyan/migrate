@@ -199,3 +199,36 @@ func TestDocumentStoresKeepDeletedRows(t *testing.T) {
 		}
 	})
 }
+
+func TestTablePatternsAndExclusions(t *testing.T) {
+	src := testdb.Open(t, "sqlite")
+	exec(t, src, `CREATE TABLE orders (id int PRIMARY KEY)`, `CREATE TABLE order_items (id int PRIMARY KEY)`,
+		`CREATE TABLE users (id int PRIMARY KEY)`, `CREATE TABLE audit_log (id int PRIMARY KEY)`)
+	cases := []struct {
+		tables, exclude []string
+		want            string
+	}{
+		{[]string{"order*", "users"}, []string{"order_items"}, "orders,users"},
+		{nil, []string{"audit_*"}, "order_items,orders,users"},
+		{[]string{"nope*"}, nil, `source has no table "nope*"`},
+		{nil, []string{"audit"}, `--exclude "audit" matches none`},
+		{[]string{"[x"}, nil, "syntax error in pattern"},
+	}
+	for _, c := range cases {
+		dst := testdb.Open(t, "sqlite")
+		var copied []string
+		opts := Options{Source: src.DB, SourceDialect: src.Dialect, Target: dst.DB, TargetDialect: dst.Dialect,
+			Tables: c.tables, Exclude: c.exclude, Progress: func(p Progress) { copied = append(copied, p.Table) }}
+		err := Copy(context.Background(), opts)
+		got := ""
+		if err != nil {
+			got = err.Error()
+		} else {
+			slices.Sort(copied)
+			got = strings.Join(slices.Compact(copied), ",")
+		}
+		if !strings.Contains(got, c.want) {
+			t.Errorf("tables %v, exclude %v: got %q, want %q", c.tables, c.exclude, got, c.want)
+		}
+	}
+}

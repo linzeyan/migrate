@@ -28,6 +28,7 @@ type syncSettings struct {
 	Source   string              `toml:"source"`
 	Target   string              `toml:"target"`
 	Tables   []string            `toml:"tables"`
+	Exclude  []string            `toml:"exclude"`
 	Batch    int                 `toml:"batch"`
 	Names    string              `toml:"names"`
 	Once     bool                `toml:"once"`
