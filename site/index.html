@@ -350,6 +350,9 @@ created migrations/20261209100000_add_posts.sql</code></pre>
             <li>A value the target can't hold stops the copy with the row named. Nothing is rounded, cut short or turned into <code>?</code>.</li>
             <li>Names keep their spelling and case, or take the target's style with <code>--names convention</code>. <code>--type users.age=smallint</code> picks a type and checks every value first.</li>
             <li><code>--once</code> stops when the target has caught up, for cron. <code>sync drop --source</code> removes the slot, capture or triggers sync added.</li>
+            <li>Pick tables by name or pattern, leave some out with <code>--exclude</code>, and sync several schemas at once with <code>--schemas sales,hr</code>.</li>
+            <li>Shape the copy on the source with <code>--rename</code>, <code>--columns</code>, <code>--where</code> and <code>--add</code>. On the target, <code>--target-where</code> leaves locked rows alone, <code>--target-add</code> sets a column on every write, and <code>--on-delete</code> keeps or marks deleted rows.</li>
+            <li><code>--indexes</code> brings indexes and unique constraints along. <code>sync check</code> runs every check and writes nothing; <code>sync verify</code> compares source and target row by row.</li>
             <li>Point <code>--target</code> at <code>elasticsearch://</code>, <code>opensearch://</code> or <code>mongodb://</code> to fill an index or collection per table, a document per row keyed by its primary key. Changes flow one way only.</li>
           </ul>
         </div>
