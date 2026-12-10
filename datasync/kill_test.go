@@ -28,7 +28,8 @@ func TestHelperCopy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := Copy(context.Background(), Options{Source: s, SourceDialect: sd, Target: d, TargetDialect: dd, Batch: 50}); err != nil {
+	slow := func(Progress) { time.Sleep(5 * time.Millisecond) }
+	if err := Copy(context.Background(), Options{Source: s, SourceDialect: sd, Target: d, TargetDialect: dd, Batch: 50, Progress: slow}); err != nil {
 		t.Fatal(err)
 	}
 }
