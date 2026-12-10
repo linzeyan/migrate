@@ -292,6 +292,7 @@ func Parse(content string, d Dialect) (*Migration, error) {
 type lexer struct {
 	dialect string
 	quote   byte
+	escape  bool
 	block   bool
 	dollar  string
 }
@@ -333,7 +334,7 @@ func (l *lexer) line(s string) (code, endsWithSemicolon bool) {
 			i++
 			continue
 		case l.quote != 0:
-			if c == '\\' && l.dialect == "mysql" && l.quote != '`' {
+			if c == '\\' && (l.dialect == "mysql" || l.escape) && l.quote != '`' {
 				i += 2
 				continue
 			}
@@ -359,6 +360,7 @@ func (l *lexer) line(s string) (code, endsWithSemicolon bool) {
 		switch {
 		case c == '\'' || c == '"' || (c == '`' && l.dialect == "mysql"):
 			l.quote = c
+			l.escape = c == '\'' && l.dialect == "postgres" && escapePrefix(s[:i])
 		case c == '$' && l.dialect == "postgres":
 			if tag := dollarTagRe.FindString(s[i:]); tag != "" {
 				l.dollar = tag
@@ -369,6 +371,19 @@ func (l *lexer) line(s string) (code, endsWithSemicolon bool) {
 		i++
 	}
 	return code, last == ';' && l.clean()
+}
+
+func escapePrefix(before string) bool {
+	n := len(before)
+	if n == 0 || before[n-1] != 'e' && before[n-1] != 'E' {
+		return false
+	}
+	if n == 1 {
+		return true
+	}
+	p := before[n-2]
+	word := p == '_' || p == '$' || p >= '0' && p <= '9' || p >= 'a' && p <= 'z' || p >= 'A' && p <= 'Z' || p >= 0x80
+	return !word
 }
 
 func cmpInt64(a, b int64) int {

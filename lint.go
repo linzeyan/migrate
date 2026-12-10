@@ -228,9 +228,10 @@ func codeOf(stmt, family string) (code, open string) {
 			i += len(tag) + end + len(tag)
 		case closer[c] != 0:
 			close := closer[c]
+			escapes := family == "mysql" && c != '`' || family == "postgres" && c == '\'' && escapePrefix(stmt[:i])
 			j := i + 1
 			for ; j < len(b); j++ {
-				if b[j] == '\\' && family == "mysql" && c != '`' {
+				if b[j] == '\\' && escapes {
 					j++
 					continue
 				}

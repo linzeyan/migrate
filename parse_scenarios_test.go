@@ -63,6 +63,15 @@ CREATE TABLE a (id INT);
 	}
 }
 
+func TestParsePostgresEscapeStringWithQuote(t *testing.T) {
+	got := up(t, migrate.Postgres, `INSERT INTO a (s) VALUES (E'it\'s; fine'), (e'\\');
+CREATE TABLE b (name TEXT DEFAULT 'x\');
+`)
+	if len(got) != 2 || !strings.Contains(got[0], `it\'s; fine`) {
+		t.Fatalf("an E'' string ends at its unescaped quote, a plain one at the first quote: %q", got)
+	}
+}
+
 func TestParseMySQLBacktickIdentifierWithSemicolon(t *testing.T) {
 	got := up(t, migrate.MySQL, "CREATE TABLE `odd;\nname` (id INT);\n")
 	if len(got) != 1 {

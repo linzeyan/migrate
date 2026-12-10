@@ -212,3 +212,12 @@ func TestLintFSReportsEveryFileNotJustTheFirst(t *testing.T) {
 type brokenFS struct{}
 
 func (brokenFS) Open(string) (fs.File, error) { return nil, fs.ErrPermission }
+
+func TestLintReadsPostgresEscapeStrings(t *testing.T) {
+	if ps := lintOne(t, Postgres, `ALTER TABLE t ALTER COLUMN a SET DEFAULT e'it\'s';`); len(ps) != 0 {
+		t.Fatalf("a backslash-escaped quote inside E'' does not close the string: %v", ps)
+	}
+	if ps := lintOne(t, Postgres, `SELECT 'x\';`); len(ps) != 0 {
+		t.Fatalf("a backslash in a standard string is a plain character: %v", ps)
+	}
+}
