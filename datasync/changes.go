@@ -44,6 +44,10 @@ type feed interface {
 	read(ctx context.Context, from, until string, batch int, apply func(changeBatch) error) error
 	// committed says the target holds every change up to pos.
 	committed(ctx context.Context, pos string) error
+	// check lists what keeps the job from following changes, changing
+	// nothing: pos is the job's position, "" before it first followed, and
+	// copied says which tables it has copied.
+	check(ctx context.Context, pos string, copied func(*table) bool) []string
 	close() error
 }
 
@@ -78,6 +82,27 @@ func newFeed(ctx context.Context, src *endpoint, opts Options, tables []*table, 
 		return newSQLiteFeed(ctx, src, tables, pos, cross, copied)
 	}
 	return nil, fmt.Errorf("following the changes of %s is not supported", src.family)
+}
+
+// checkFollow runs the checks following changes needs, changing nothing.
+func checkFollow(ctx context.Context, src *endpoint, opts Options, tables []*table, cross bool, states map[string]state) error {
+	changes, started := states[changesRow]
+	if !started && len(states) > 0 {
+		return notFollowed(opts.Job)
+	}
+	f, err := newFeed(ctx, src, opts, tables, "", cross, states, nil)
+	if err != nil {
+		return fmt.Errorf("source: %w", err)
+	}
+	defer func() { _ = f.close() }()
+	if problems := f.check(ctx, changes.pos, func(t *table) bool { _, ok := states[t.name]; return ok }); len(problems) > 0 {
+		return fmt.Errorf("cannot follow changes:\n  %s", strings.Join(problems, "\n  "))
+	}
+	return nil
+}
+
+func notFollowed(job string) error {
+	return fmt.Errorf("job %s was copied without following changes; run sync drop for it, or pick another job", job)
 }
 
 func follow(ctx context.Context, src *endpoint, dst store, f feed, opts Options, from state) error {

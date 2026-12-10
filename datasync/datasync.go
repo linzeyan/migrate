@@ -243,12 +243,21 @@ func open(ctx context.Context, db *sql.DB, d migrate.Dialect) (*endpoint, error)
 	return &endpoint{conn: conn, family: f}, nil
 }
 
-// Check runs every check Copy and Sync run before they write — the
-// tables, the rules, the target's names and types, and every source value
-// a conversion could change — and writes nothing.
+// Check runs every check Copy runs before it writes — the tables, the
+// rules, the target's names and types, the columns of the target tables
+// that exist, and every source value a conversion could change — and
+// writes nothing.
 func Check(ctx context.Context, opts Options) error {
 	opts.check = true
 	return runOnce(ctx, opts, false)
+}
+
+// CheckSync runs Check's checks, and those Sync runs before it follows the
+// source's changes: the change log's settings, the user's privileges, and
+// for a job that ran, that its slot, capture or triggers are still there.
+func CheckSync(ctx context.Context, opts Options) error {
+	opts.check = true
+	return runOnce(ctx, opts, true)
 }
 
 // Copy copies the source's tables to the target, continuing an earlier,
@@ -312,18 +321,24 @@ func runOnce(ctx context.Context, opts Options, following bool) error {
 	if err := dst.prepare(ctx, src, opts, tables); err != nil {
 		return err
 	}
-	if opts.check {
-		return nil
-	}
 	states, err := dst.states(ctx)
 	if err != nil {
 		return fmt.Errorf("target: %w", err)
+	}
+	if opts.check {
+		for _, t := range tables {
+			_, t.grow = states[t.name]
+		}
+		if err := dst.createTables(ctx, tables); err != nil || !following {
+			return err
+		}
+		return checkFollow(ctx, src, opts, tables, cross, states)
 	}
 	var f feed
 	changes, started := states[changesRow]
 	if following {
 		if !started && len(states) > 0 {
-			return fmt.Errorf("job %s was copied without following changes; run sync drop for it, or pick another job", opts.Job)
+			return notFollowed(opts.Job)
 		}
 		reset := func(t *table) error { return dst.reset(ctx, t.name) }
 		if f, err = newFeed(ctx, src, opts, tables, changes.pos, cross, states, reset); err != nil {
@@ -592,29 +607,16 @@ func ensureTable(ctx context.Context, dst *endpoint, srcFamily string, t *table,
 		if err != nil || ok {
 			return err
 		}
-	} else if i := slices.IndexFunc(existing, func(e *table) bool { return fold.tables(e.name) == fold.tables(t.out()) }); i >= 0 {
-		var missing []string
-		names := make([]string, 0, len(t.cols)+len(t.targetAdd))
-		for _, c := range t.cols {
-			names = append(names, c.out())
-		}
-		for _, x := range t.targetAdd {
-			names = append(names, x.name)
-		}
-		for _, n := range names {
-			if !slices.ContainsFunc(existing[i].cols, func(e *column) bool { return fold.columns(e.name) == fold.columns(n) }) {
-				missing = append(missing, n)
-			}
-		}
+	} else if name, missing, ok := missingColumns(t, existing, fold); ok {
 		if len(missing) > 0 && t.grow {
 			if err := reset(); err != nil {
 				return err
 			}
 			t.recopy = true
-			return addColumns(ctx, dst, srcFamily, t, existing[i].name, missing)
+			return addColumns(ctx, dst, srcFamily, t, name, missing)
 		}
 		if len(missing) > 0 {
-			return fmt.Errorf("target table %s has no column %s; add it or drop the table", existing[i].name, strings.Join(missing, ", "))
+			return fmt.Errorf("target table %s has no column %s; add it or drop the table", name, strings.Join(missing, ", "))
 		}
 		return nil
 	}
@@ -627,6 +629,28 @@ func ensureTable(ctx context.Context, dst *endpoint, srcFamily string, t *table,
 	}
 	createIndexes(ctx, dst, srcFamily, t)
 	return nil
+}
+
+// missingColumns finds t among the target's tables: its name there, and the
+// columns of t, with those of TargetAdd, it lacks.
+func missingColumns(t *table, existing []*table, fold folding) (name string, missing []string, ok bool) {
+	i := slices.IndexFunc(existing, func(e *table) bool { return fold.tables(e.name) == fold.tables(t.out()) })
+	if i < 0 {
+		return "", nil, false
+	}
+	names := make([]string, 0, len(t.cols)+len(t.targetAdd))
+	for _, c := range t.cols {
+		names = append(names, c.out())
+	}
+	for _, x := range t.targetAdd {
+		names = append(names, x.name)
+	}
+	for _, n := range names {
+		if !slices.ContainsFunc(existing[i].cols, func(e *column) bool { return fold.columns(e.name) == fold.columns(n) }) {
+			missing = append(missing, n)
+		}
+	}
+	return existing[i].name, missing, true
 }
 
 // resolveIndexes names the target columns of t's indexes, or says why an
@@ -688,6 +712,18 @@ func createIndexes(ctx context.Context, dst *endpoint, srcFamily string, t *tabl
 	}
 }
 
+// addable is the type addColumns gives column n of t, the target's table
+// name.
+func addable(family, srcFamily string, t *table, name, n string) (string, error) {
+	if i := slices.IndexFunc(t.cols, func(c *column) bool { return c.out() == n }); i >= 0 {
+		return columnType(family, srcFamily, t.cols[i], keyBudget(family, t, t.cols[i]))
+	}
+	if j := slices.IndexFunc(t.targetAdd, func(x targetExpr) bool { return x.name == n }); j >= 0 && t.targetAdd[j].typ != "" {
+		return t.targetAdd[j].typ, nil
+	}
+	return "", fmt.Errorf("target table %s has no column %s; add it or drop the table", name, n)
+}
+
 // addColumns adds to the target table the columns of t named missing, which
 // the job's earlier runs did not copy: columns the source table gained.
 func addColumns(ctx context.Context, dst *endpoint, srcFamily string, t *table, name string, missing []string) error {
@@ -696,15 +732,7 @@ func addColumns(ctx context.Context, dst *endpoint, srcFamily string, t *table, 
 		add = "ADD "
 	}
 	for _, n := range missing {
-		var typ string
-		var err error
-		if i := slices.IndexFunc(t.cols, func(c *column) bool { return c.out() == n }); i >= 0 {
-			typ, err = columnType(dst.family, srcFamily, t.cols[i], keyBudget(dst.family, t, t.cols[i]))
-		} else if j := slices.IndexFunc(t.targetAdd, func(x targetExpr) bool { return x.name == n }); j >= 0 && t.targetAdd[j].typ != "" {
-			typ = t.targetAdd[j].typ
-		} else {
-			err = fmt.Errorf("target table %s has no column %s; add it or drop the table", name, n)
-		}
+		typ, err := addable(dst.family, srcFamily, t, name, n)
 		if err != nil {
 			return err
 		}

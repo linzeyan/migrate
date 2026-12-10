@@ -44,6 +44,41 @@ func newMSFeed(ctx context.Context, src *endpoint, tables []*table, pos string, 
 	return f, nil
 }
 
+func (f *msFeed) check(ctx context.Context, pos string, copied func(*table) bool) []string {
+	var problems []string
+	var agent sql.NullString
+	err := f.src.conn.QueryRowContext(ctx, `SELECT TOP (1) status_desc FROM sys.dm_server_services WHERE servicename LIKE N'SQL Server Agent%'`).Scan(&agent)
+	if err == nil && agent.String != "Running" {
+		problems = append(problems, "SQL Server Agent is not running, and change data capture needs it (SQL Server Express has no Agent; use --copy-only)")
+	}
+	var enabled bool
+	var sysadmin, owner sql.NullInt64
+	if err := f.src.conn.QueryRowContext(ctx, `SELECT is_cdc_enabled, IS_SRVROLEMEMBER('sysadmin'), IS_MEMBER('db_owner') FROM sys.databases WHERE name = DB_NAME()`).
+		Scan(&enabled, &sysadmin, &owner); err != nil {
+		return append(problems, err.Error())
+	}
+	if !enabled && sysadmin.Int64 != 1 {
+		problems = append(problems, "change data capture is off for this database, and turning it on needs sysadmin")
+	}
+	for _, t := range f.tables {
+		inst, err := f.instance(ctx, quoteIdent("sqlserver", t.name))
+		if err != nil {
+			return append(problems, err.Error())
+		}
+		switch {
+		case inst == "" && pos != "" && copied(t):
+			problems = append(problems, lostCapture(t).Error())
+		case inst == "" && owner.Int64 != 1 && sysadmin.Int64 != 1:
+			problems = append(problems, t.name+": capturing its changes needs db_owner")
+		case inst == "":
+			if err := f.checkLOBLimit(ctx, t.name); err != nil {
+				problems = append(problems, err.Error())
+			}
+		}
+	}
+	return problems
+}
+
 // enable turns on change data capture for the database and every synced
 // table that has no capture instance yet.
 func (f *msFeed) enable(ctx context.Context, copied func(*table) bool) error {

@@ -295,6 +295,29 @@ func (f *binlogFeed) position(ctx context.Context) (string, error) {
 
 func (f *binlogFeed) start(ctx context.Context) (string, error) { return f.position(ctx) }
 
+func (f *binlogFeed) check(ctx context.Context, _ string, _ func(*table) bool) []string {
+	pos, err := f.position(ctx)
+	if err != nil {
+		return []string{"read the binary log position (needs REPLICATION CLIENT): " + err.Error()}
+	}
+	p, err := parseBinlogPos(pos)
+	if err != nil {
+		return []string{err.Error()}
+	}
+	syncer := replication.NewBinlogSyncer(f.cfg)
+	defer syncer.Close()
+	stream, err := syncer.StartSync(gomysql.Position{Name: p.file, Pos: p.pos})
+	if err == nil {
+		evCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		_, err = stream.GetEvent(evCtx)
+		cancel()
+	}
+	if err != nil {
+		return []string{"read the binary log as a replica (needs REPLICATION SLAVE): " + err.Error()}
+	}
+	return nil
+}
+
 func (f *binlogFeed) marker(ctx context.Context) (string, error) { return f.position(ctx) }
 
 func (f *binlogFeed) read(ctx context.Context, from, until string, batch int, apply func(changeBatch) error) error {

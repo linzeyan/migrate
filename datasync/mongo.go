@@ -31,6 +31,7 @@ type mongoStore struct {
 	// kept in its checkpoint: a collection has no schema to tell which
 	// columns an earlier run copied.
 	fields map[string][]string
+	check  bool
 }
 
 func openMongoStore(ctx context.Context, opts Options) (*mongoStore, error) {
@@ -90,6 +91,7 @@ func (s *mongoStore) prepare(_ context.Context, _ *endpoint, opts Options, table
 	if problems = append(problems, more...); len(problems) > 0 {
 		return fmt.Errorf("cannot copy:\n  %s", strings.Join(problems, "\n  "))
 	}
+	s.check = opts.check
 	return nil
 }
 
@@ -162,6 +164,9 @@ func (s *mongoStore) createIndexes(ctx context.Context, t *table) {
 // createTables notes each table's fields and, for a table an earlier run
 // copied with fewer, resets its checkpoint and sets t.recopy.
 func (s *mongoStore) createTables(ctx context.Context, tables []*table) error {
+	if s.check {
+		return nil
+	}
 	for _, t := range tables {
 		var names []string
 		for _, c := range t.cols {

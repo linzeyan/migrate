@@ -95,6 +95,54 @@ func (f *pgFeed) publish(ctx context.Context, copied func(*table) bool) error {
 	return err
 }
 
+func (f *pgFeed) check(ctx context.Context, pos string, copied func(*table) bool) []string {
+	var problems []string
+	conn, err := pgconn.Connect(ctx, f.url)
+	if err == nil {
+		_, err = pglogrepl.IdentifySystem(ctx, conn)
+		_ = conn.Close(ctx)
+	}
+	if err != nil {
+		problems = append(problems, "open a replication connection (needs the REPLICATION attribute and a pg_hba.conf line for replication): "+err.Error())
+	}
+	names := make([]string, len(f.tables))
+	for i, t := range f.tables {
+		names[i] = t.name
+	}
+	others, err := queryStrings(ctx, f.src.conn, `SELECT tablename FROM pg_tables WHERE schemaname = $1 AND tablename = ANY($2)
+		AND tableowner <> current_user AND NOT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) ORDER BY tablename`, f.schema, names)
+	if err != nil {
+		return append(problems, err.Error())
+	}
+	if len(others) > 0 {
+		problems = append(problems, "publishing a table needs owning it, and the user does not own "+strings.Join(others, ", "))
+	}
+	if pos == "" {
+		return problems
+	}
+	slot, _, err := parsePGPos(pos)
+	if err != nil {
+		return append(problems, err.Error())
+	}
+	var exists bool
+	if err := f.src.conn.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = $1)`, slot).Scan(&exists); err != nil {
+		return append(problems, err.Error())
+	}
+	if !exists {
+		problems = append(problems, "the job's replication slot "+slot+" is gone; run sync drop for the job and copy again")
+	}
+	have, err := queryStrings(ctx, f.src.conn, `SELECT tablename FROM pg_publication_tables WHERE pubname = $1 AND schemaname = $2`, slot, f.schema)
+	if err != nil {
+		return append(problems, err.Error())
+	}
+	for _, t := range f.tables {
+		if copied(t) && !slices.Contains(have, t.name) {
+			problems = append(problems, lostCapture(t).Error())
+		}
+	}
+	return problems
+}
+
 func (f *pgFeed) start(ctx context.Context) (string, error) {
 	b := make([]byte, 8)
 	_, _ = rand.Read(b)

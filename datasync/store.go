@@ -65,12 +65,15 @@ type sqlStore struct {
 	batch   int
 	fold    folding
 	writers map[*table]*writer
+	// check makes createTables report what it would refuse, and write
+	// nothing.
+	check bool
 }
 
 func (s *sqlStore) family() string { return s.dst.family }
 
 func (s *sqlStore) prepare(ctx context.Context, src *endpoint, opts Options, tables []*table) error {
-	s.src, s.batch = src.family, opts.Batch
+	s.src, s.batch, s.check = src.family, opts.Batch, opts.check
 	rename(opts.Names, opts.Rename, s.dst.family, tables)
 	var err error
 	if s.fold, err = targetFolding(ctx, s.dst); err != nil {
@@ -116,6 +119,9 @@ func (s *sqlStore) createTables(ctx context.Context, tables []*table) error {
 	if err != nil {
 		return fmt.Errorf("target: %w", err)
 	}
+	if s.check {
+		return s.checkTables(tables, existing)
+	}
 	for _, t := range tables {
 		if err := ensureTable(ctx, s.dst, s.src, t, existing, s.fold, func() error { return s.reset(ctx, t.name) }); err != nil {
 			return err
@@ -129,6 +135,32 @@ func (s *sqlStore) createTables(ctx context.Context, tables []*table) error {
 		if s.writers[t], err = newWriter(s.dst, s.src, t, targetSpecs(t, created, s.fold), s.batch); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// checkTables lists what ensureTable would refuse: a table it cannot create,
+// a column an existing table lacks that it would not add.
+func (s *sqlStore) checkTables(tables, existing []*table) error {
+	var problems []string
+	for _, t := range tables {
+		name, missing, ok := missingColumns(t, existing, s.fold)
+		if !ok {
+			if _, err := createTable(s.dst.family, s.src, t); err != nil {
+				problems = append(problems, fmt.Sprintf("%s: %v", t.name, err))
+			}
+			continue
+		}
+		for _, n := range missing {
+			if _, err := addable(s.dst.family, s.src, t, name, n); err != nil {
+				problems = append(problems, err.Error())
+			} else if !t.grow {
+				problems = append(problems, fmt.Sprintf("target table %s has no column %s; add it or drop the table", name, n))
+			}
+		}
+	}
+	if len(problems) > 0 {
+		return fmt.Errorf("cannot copy:\n  %s", strings.Join(problems, "\n  "))
 	}
 	return nil
 }

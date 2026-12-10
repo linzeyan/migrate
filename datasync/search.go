@@ -27,6 +27,7 @@ type searchStore struct {
 	http       *http.Client
 	types      map[*column]string
 	keys       map[*table][]int
+	check      bool
 }
 
 // bulkBytes is how large one _bulk request grows before it is sent.
@@ -128,7 +129,7 @@ func (s *searchStore) prepare(ctx context.Context, src *endpoint, opts Options, 
 	if problems = append(problems, more...); len(problems) > 0 {
 		return fmt.Errorf("cannot copy:\n  %s", strings.Join(problems, "\n  "))
 	}
-	if opts.check {
+	if s.check = opts.check; s.check {
 		return nil
 	}
 	return s.ensureIndex(ctx, StateTable, map[string]any{
@@ -183,6 +184,9 @@ func (s *searchStore) reset(ctx context.Context, tbl string) error {
 }
 
 func (s *searchStore) createTables(ctx context.Context, tables []*table) error {
+	if s.check {
+		return nil
+	}
 	for _, t := range tables {
 		props := map[string]any{}
 		for _, c := range t.cols {

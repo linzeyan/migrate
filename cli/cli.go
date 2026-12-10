@@ -135,8 +135,10 @@ Commands:
                   an interrupted run continues where it stopped
   sync status     show how far a job got on --target
   sync check      run every check sync runs before writing (URLs, tables,
-                  rules, names, types, values that would not fit), and write
-                  nothing
+                  rules, names, types, values that would not fit, the
+                  columns of target tables that exist, and without
+                  --copy-only the change log's settings and privileges),
+                  and write nothing
   sync verify     compare the source with the target row by row, or with
                   its documents, with the job's rules; exits 1 and lists
                   examples when they differ
@@ -818,7 +820,11 @@ func runSync(ctx context.Context, g globals, rest []string, stdout io.Writer) er
 	case sub == "verify":
 		return verifySync(ctx, opts, stdout)
 	case sub == "check":
-		if err := datasync.Check(ctx, opts); err != nil {
+		check := datasync.CheckSync
+		if g.copyOnly {
+			check = datasync.Check
+		}
+		if err := check(ctx, opts); err != nil {
 			return err
 		}
 		fmt.Fprintf(stdout, "job %s: ready to sync\n", g.job)

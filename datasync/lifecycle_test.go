@@ -284,3 +284,50 @@ func TestSyncSurvivesKill9WhileFollowing(t *testing.T) {
 		requireSame(t, src, dst, "items", "pairs")
 	})
 }
+
+func TestCheckSyncChangesNothing(t *testing.T) {
+	eachFollower(t, func(t *testing.T, src, dst testdb.Target) {
+		createFollowTables(t, src, 3)
+		opts := syncOpts(src, dst, 7)
+		if err := CheckSync(context.Background(), opts); err != nil {
+			t.Fatal(err)
+		}
+		if l := leftovers(t, src); len(l) != 0 {
+			t.Fatalf("check left on the source: %v", l)
+		}
+		if st := status(t, dst); st.Following || len(st.Tables) != 0 {
+			t.Fatalf("check wrote to the target: %+v", st)
+		}
+		if err := Sync(context.Background(), opts); err != nil {
+			t.Fatal(err)
+		}
+		if err := CheckSync(context.Background(), opts); err != nil {
+			t.Fatalf("check after a sync: %v", err)
+		}
+		var lose string
+		switch fam(src) {
+		case "postgres":
+			lose = `DROP PUBLICATION ` + leftovers(t, src)[1]
+		case "sqlite":
+			lose = `DROP TRIGGER ` + leftovers(t, src)[1]
+		default:
+			return
+		}
+		exec(t, src, lose)
+		if err := CheckSync(context.Background(), opts); err == nil || !strings.Contains(err.Error(), "cannot follow changes") {
+			t.Fatalf("check after the capture was lost: %v", err)
+		}
+	})
+}
+
+func TestCheckFindsTargetTablesItCannotUse(t *testing.T) {
+	src, dst := testdb.Open(t, "sqlite"), testdb.Open(t, "sqlite")
+	createOrders(t, src)
+	exec(t, dst, `CREATE TABLE orders (id int PRIMARY KEY, status varchar(20))`)
+	opts := Options{Source: src.DB, SourceDialect: src.Dialect, Target: dst.DB, TargetDialect: dst.Dialect,
+		TargetAdd: map[string]Computed{"orders.flag": {Expr: "1"}}}
+	err := Check(context.Background(), opts)
+	if err == nil || !strings.Contains(err.Error(), "orders has no column qty") || !strings.Contains(err.Error(), "orders has no column flag") {
+		t.Fatalf("got %v", err)
+	}
+}

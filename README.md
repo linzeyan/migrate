@@ -305,8 +305,11 @@ job default
 ```
 
 `migrate sync check` runs every check a sync runs before it writes — the
-tables, the rules, the target's names and types, and every source value a
-`--type` could change — and writes nothing. `migrate sync verify` compares
+tables, the rules, the target's names and types, the columns of target
+tables that already exist, every source value a `--type` could change, and,
+unless `--copy-only`, what following the change log needs: its settings, the
+user's privileges (it connects as a replica on MySQL and PostgreSQL), and for
+a job that ran, its slot, capture or triggers — and writes nothing. `migrate sync verify` compares
 the source with the target row by row by primary key — or with each row's
 document in Elasticsearch, OpenSearch and MongoDB — with the same rules, and
 lists rows missing, different or extra on the target (exit status 1 when any

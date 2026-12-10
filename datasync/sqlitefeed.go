@@ -99,6 +99,37 @@ func (f *sqliteFeed) install(ctx context.Context) error {
 
 func sqlString(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
 
+func (f *sqliteFeed) check(ctx context.Context, pos string, copied func(*table) bool) []string {
+	tx, err := f.src.conn.BeginTx(ctx, nil)
+	if err == nil {
+		_, err = tx.ExecContext(ctx, `CREATE TABLE migrate_sync_check (x)`)
+		_ = tx.Rollback()
+	}
+	if err != nil {
+		return []string{"sync adds triggers to the source, which it cannot write: " + err.Error()}
+	}
+	if pos == "" {
+		return nil
+	}
+	if f.id, _, err = parseSQLitePos(pos); err != nil {
+		return []string{err.Error()}
+	}
+	var problems []string
+	for _, t := range f.tables {
+		if !copied(t) {
+			continue
+		}
+		ok, err := f.hasTriggers(ctx, t)
+		if err != nil {
+			return append(problems, err.Error())
+		}
+		if !ok {
+			problems = append(problems, lostCapture(t).Error())
+		}
+	}
+	return problems
+}
+
 func (f *sqliteFeed) start(ctx context.Context) (string, error) {
 	b := make([]byte, 8)
 	_, _ = rand.Read(b)
