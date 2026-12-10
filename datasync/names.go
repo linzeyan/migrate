@@ -16,9 +16,10 @@ const (
 	// including its case. It is the default.
 	NamesKeep Names = iota
 	// NamesConvention rewrites names in the target engine's usual style:
-	// snake_case for PostgreSQL, MySQL, MariaDB and SQLite (UserAccounts
-	// becomes user_accounts), PascalCase for SQL Server (user_accounts
-	// becomes UserAccounts).
+	// snake_case for PostgreSQL, MySQL, MariaDB, SQLite, Elasticsearch and
+	// OpenSearch (UserAccounts becomes user_accounts), PascalCase for SQL
+	// Server (user_accounts becomes UserAccounts), camelCase for MongoDB
+	// (user_accounts becomes userAccounts).
 	NamesConvention
 )
 
@@ -102,13 +103,25 @@ func pascalCase(s string) string {
 	return strings.Join(w, "")
 }
 
+func camelCase(s string) string {
+	p := pascalCase(s)
+	if p == "" {
+		return p
+	}
+	r, n := utf8.DecodeRuneInString(p)
+	return string(unicode.ToLower(r)) + p[n:]
+}
+
 func rename(style Names, family string, tables []*table) {
 	if style != NamesConvention {
 		return
 	}
 	f := snakeCase
-	if family == "sqlserver" {
+	switch family {
+	case "sqlserver":
 		f = pascalCase
+	case "mongodb":
+		f = camelCase
 	}
 	for _, t := range tables {
 		t.to = f(t.name)

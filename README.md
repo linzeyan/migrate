@@ -236,7 +236,8 @@ their definitions are not compared.
 ## Sync tables to another database
 
 `migrate sync` copies tables between SQLite, PostgreSQL, MySQL, MariaDB and
-SQL Server, in any direction, then keeps the target up to date: every row the
+SQL Server, in any direction — or into Elasticsearch, OpenSearch and MongoDB
+(see below) — then keeps the target up to date: every row the
 source inserts, updates or deletes is applied to the target, read from the
 source's own change log. Missing tables are created on the target with the
 closest types the target has; the same engine keeps its own types.
@@ -346,6 +347,48 @@ rows:
 migrate: cannot copy:
   users.age to smallint, row id=8812: 70000 does not fit in int16
 ```
+
+### Into Elasticsearch, OpenSearch or MongoDB
+
+The same command copies into a search index or a document database, and then
+follows changes the same way. Nothing flows back from it to the source.
+
+```sh
+migrate sync --source postgres://… --target elasticsearch://elastic:secret@search:9200?tls=true
+migrate sync --source mysql://…    --target opensearch://search:9200
+migrate sync --source sqlite://app.db --target mongodb://app:secret@mongo:27017/app
+```
+
+Each table becomes an index (its name in lowercase) or a collection, and each
+row a document whose id is the primary key: the key's value, or for a key of
+several columns a JSON array of them on Elasticsearch and OpenSearch and a
+subdocument on MongoDB. A missing index is created with a mapping chosen from
+the column types; an index that exists is used as it is.
+
+| Column | Elasticsearch, OpenSearch | MongoDB |
+|---|---|---|
+| integers | `short`, `integer`, `long` | int32, int64 |
+| decimal | `scaled_float` up to 18 digits, else `keyword` (the exact digits stay in `_source`) | Decimal128 up to 34 digits, else string |
+| float, double | `float`, `double` | double |
+| text | `text` with a `keyword` subfield | string |
+| binary | `binary` (base64) | binary |
+| date, timestamp | `date`, with the exact text in `_source` | date; values finer than a millisecond stop the copy, use `--type t.c=string` |
+| time, UUID | `keyword` | string |
+| JSON | `object` not indexed (`enabled: false`) | subdocument or array |
+
+`--type t.c=keyword` (any field type on Elasticsearch and OpenSearch) or
+`--type t.c=string` (MongoDB) overrides the choice. Names with a dot, field
+names Elasticsearch reserves (`_id`, `_source`…), MongoDB fields starting with
+`$` and tables whose lowercase names collide are refused before anything is
+written; `--names convention` gives snake_case, or camelCase on MongoDB.
+NaN and infinity cannot be stored in Elasticsearch or OpenSearch. A JSON
+`null` and SQL `NULL` both become `null`.
+
+These stores have no transactions, so each page is written first and its
+checkpoint, in a `migrate_sync` index or collection, after it: a run that dies
+in between writes that page again, which changes nothing. `TRUNCATE` deletes
+every document of the index or collection. `sync status` and `sync drop` work
+on these targets too.
 
 ## Use it as a library
 

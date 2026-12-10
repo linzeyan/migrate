@@ -12,6 +12,11 @@
 // Every copied table needs a primary key. Indexes other than the primary
 // key, foreign keys, defaults and checks are not copied.
 //
+// Options.TargetURL copies into Elasticsearch, OpenSearch or MongoDB
+// instead: an index or collection per table, a document per row. These
+// have no transactions, so each page is written before its checkpoint and
+// a rerun writes it again.
+//
 //	err := datasync.Copy(ctx, datasync.Options{
 //		Source: src, SourceDialect: migrate.MySQL,
 //		Target: dst, TargetDialect: migrate.Postgres,
@@ -45,6 +50,10 @@ type Options struct {
 	SourceDialect migrate.Dialect
 	Target        *sql.DB
 	TargetDialect migrate.Dialect
+	// TargetURL, when set, names a document store to copy into instead of
+	// Target: elasticsearch://, opensearch://, mongodb:// or mongodb+srv://
+	// (see IsDocumentURL). Changes only flow from the source to it.
+	TargetURL string
 	// Tables to copy; every table of the source's current schema when
 	// empty, except migrate's own history and lock tables and StateTable.
 	Tables []string
@@ -114,7 +123,8 @@ type state struct {
 	lastKey []any
 	rows    int64
 	// pos is the change log position of the changesRow.
-	pos string
+	pos     string
+	updated time.Time
 }
 
 // changesRow is the StateTable row that records how far a job has
@@ -186,13 +196,14 @@ func run(ctx context.Context, opts Options, following bool) error {
 		return fmt.Errorf("source: %w", err)
 	}
 	defer src.conn.Close()
-	dst, err := open(ctx, opts.Target, opts.TargetDialect)
+	dst, err := openStore(ctx, opts)
 	if err != nil {
 		return fmt.Errorf("target: %w", err)
 	}
-	defer dst.conn.Close()
+	defer func() { _ = dst.close() }()
 
-	all, err := inspect(ctx, src.conn, src.family, src.family != dst.family)
+	cross := src.family != dst.family()
+	all, err := inspect(ctx, src.conn, src.family, cross)
 	if err != nil {
 		return fmt.Errorf("source: %w", err)
 	}
@@ -200,28 +211,12 @@ func run(ctx context.Context, opts Options, following bool) error {
 	if err != nil {
 		return err
 	}
-	rename(opts.Names, dst.family, tables)
-	fold, err := targetFolding(ctx, dst)
+	if err := dst.prepare(ctx, src, opts, tables); err != nil {
+		return err
+	}
+	states, err := dst.states(ctx)
 	if err != nil {
 		return fmt.Errorf("target: %w", err)
-	}
-	problems := checkNames(dst.family, fold, tables)
-	problems = append(problems, applyTypes(dst.family, tables, opts.Types)...)
-	if len(problems) == 0 {
-		if problems, err = checkConversions(ctx, src, dst.family, tables); err != nil {
-			return fmt.Errorf("source: %w", err)
-		}
-	}
-	if len(problems) > 0 {
-		return fmt.Errorf("cannot copy:\n  %s", strings.Join(problems, "\n  "))
-	}
-
-	if err := ensureTable(ctx, dst, "", stateTable, nil, fold); err != nil {
-		return err
-	}
-	states, err := loadStates(ctx, dst, opts.Job)
-	if err != nil {
-		return err
 	}
 	var f feed
 	changes, started := states[changesRow]
@@ -229,7 +224,7 @@ func run(ctx context.Context, opts Options, following bool) error {
 		if !started && len(states) > 0 {
 			return fmt.Errorf("job %s was copied without following changes; run sync drop for it, or pick another job", opts.Job)
 		}
-		if f, err = newFeed(ctx, src, opts, tables, changes.pos, src.family != dst.family, states); err != nil {
+		if f, err = newFeed(ctx, src, opts, tables, changes.pos, cross, states); err != nil {
 			return fmt.Errorf("source: %w", err)
 		}
 		defer func() { _ = f.close() }()
@@ -237,31 +232,13 @@ func run(ctx context.Context, opts Options, following bool) error {
 			if changes.pos, err = f.start(ctx); err != nil {
 				return fmt.Errorf("source: %w", err)
 			}
-			if err := inTx(ctx, dst, func(tx *sql.Tx) error {
-				return saveState(ctx, tx, dst, opts.Job, changesRow, false, changes.pos, 0)
-			}); err != nil {
+			if err := dst.writeChanges(ctx, nil, changes.pos, 0); err != nil {
 				return err
 			}
 		}
 	}
-	existing, err := inspect(ctx, dst.conn, dst.family, true)
-	if err != nil {
-		return fmt.Errorf("target: %w", err)
-	}
-	for _, t := range tables {
-		if err := ensureTable(ctx, dst, src.family, t, existing, fold); err != nil {
-			return err
-		}
-	}
-	created, err := inspect(ctx, dst.conn, dst.family, true)
-	if err != nil {
-		return fmt.Errorf("target: %w", err)
-	}
-	writers := map[*table]*writer{}
-	for _, t := range tables {
-		if writers[t], err = newWriter(dst, src.family, t, targetSpecs(t, created, fold), opts.Batch); err != nil {
-			return err
-		}
+	if err := dst.createTables(ctx, tables); err != nil {
+		return err
 	}
 	for _, t := range tables {
 		st := states[t.name]
@@ -271,14 +248,14 @@ func run(ctx context.Context, opts Options, following bool) error {
 			}
 			continue
 		}
-		if err := copyTable(ctx, src, dst, t, opts, st, writers[t]); err != nil {
+		if err := copyTable(ctx, src, dst, t, opts, st); err != nil {
 			return fmt.Errorf("copy %s: %w", t.name, err)
 		}
 	}
 	if f == nil {
 		return nil
 	}
-	return follow(ctx, src, dst, f, writers, opts, changes)
+	return follow(ctx, src, dst, f, opts, changes)
 }
 
 func selectTables(all []*table, names []string, srcFamily string) ([]*table, error) {
@@ -370,7 +347,7 @@ func ensureTable(ctx context.Context, dst *endpoint, srcFamily string, t *table,
 }
 
 func loadStates(ctx context.Context, dst *endpoint, job string) (map[string]state, error) {
-	rows, err := dst.conn.QueryContext(ctx, `SELECT tbl, done, last_key, row_count FROM `+
+	rows, err := dst.conn.QueryContext(ctx, `SELECT tbl, done, last_key, row_count, updated_at FROM `+
 		quoteIdent(dst.family, StateTable)+` WHERE job = `+placeholder(dst.family, 1), job)
 	if err != nil {
 		return nil, err
@@ -378,10 +355,10 @@ func loadStates(ctx context.Context, dst *endpoint, job string) (map[string]stat
 	out := map[string]state{}
 	for rows.Next() {
 		var tbl string
-		var done any
+		var done, updated any
 		var key sql.NullString
 		var st state
-		if err := rows.Scan(&tbl, &done, &key, &st.rows); err != nil {
+		if err := rows.Scan(&tbl, &done, &key, &st.rows, &updated); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -391,6 +368,12 @@ func loadStates(ctx context.Context, dst *endpoint, job string) (map[string]stat
 			return nil, err
 		}
 		st.done = b.(bool)
+		at, err := normalize(kindTimestampTZ, updated)
+		if err != nil {
+			rows.Close()
+			return nil, err
+		}
+		st.updated = at.(time.Time)
 		if tbl == changesRow {
 			st.pos = key.String
 		} else if key.Valid {
@@ -432,17 +415,18 @@ func targetSpecs(t *table, target []*table, fold folding) []*column {
 	return specs
 }
 
-func copyTable(ctx context.Context, src, dst *endpoint, t *table, opts Options, st state, w *writer) error {
+func copyTable(ctx context.Context, src *endpoint, dst store, t *table, opts Options, st state) error {
 	keyIdx := make([]int, len(t.key))
 	for i, k := range t.key {
 		keyIdx[i] = slices.Index(t.cols, k)
 	}
-	firstStmt, err := src.conn.PrepareContext(ctx, pageQuery(src.family, t, true, w.limit))
+	limit := dst.pageSize(t)
+	firstStmt, err := src.conn.PrepareContext(ctx, pageQuery(src.family, t, true, limit))
 	if err != nil {
 		return err
 	}
 	defer func() { _ = firstStmt.Close() }()
-	nextStmt, err := src.conn.PrepareContext(ctx, pageQuery(src.family, t, false, w.limit))
+	nextStmt, err := src.conn.PrepareContext(ctx, pageQuery(src.family, t, false, limit))
 	if err != nil {
 		return err
 	}
@@ -467,36 +451,15 @@ func copyTable(ctx context.Context, src, dst *endpoint, t *table, opts Options, 
 			return err
 		}
 		n := len(page) / len(t.cols)
-		done := n < w.limit
-		key := st.lastKey
+		next := state{done: n < limit, lastKey: st.lastKey, rows: st.rows + int64(n)}
 		if n > 0 {
-			key = last
+			next.lastKey = last
 		}
-		encoded := any(nil)
-		if key != nil {
-			s, err := encodeKey(key)
-			if err != nil {
-				return err
-			}
-			encoded = s
-		}
-
-		tx, err := dst.conn.BeginTx(ctx, nil)
-		if err != nil {
+		if err := dst.writePage(ctx, t, page, next); err != nil {
 			return err
 		}
-		err = w.upsert(ctx, tx, page)
-		if err == nil {
-			err = saveState(ctx, tx, dst, opts.Job, t.name, done, encoded, st.rows+int64(n))
-		}
-		if err != nil {
-			_ = tx.Rollback()
-			return err
-		}
-		if err := tx.Commit(); err != nil {
-			return err
-		}
-		st = state{done: done, lastKey: key, rows: st.rows + int64(n)}
+		st = next
+		done := st.done
 		if opts.Progress != nil {
 			opts.Progress(Progress{Table: t.name, Rows: st.rows, Done: done})
 		}

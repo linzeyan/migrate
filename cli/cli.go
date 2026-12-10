@@ -85,16 +85,21 @@ Commands:
                   binary log, PostgreSQL logical replication, SQL Server change
                   data capture, SQLite triggers) until interrupted
                     --source URL    default $SYNC_SOURCE_URL
-                    --target URL    default $SYNC_TARGET_URL
+                    --target URL    default $SYNC_TARGET_URL; also
+                                    elasticsearch://, opensearch://, mongodb://
+                                    (one index or collection per table, never
+                                    synced back)
                     --tables a,b    default every table with a primary key
                     --job NAME      checkpoint name; default "default"
                     --batch N       rows per page; default 1000
                     --type T.C=TYPE give column C of table T this target type,
                                     e.g. --type users.age=bigint; repeatable.
+                                    A field type on Elasticsearch and OpenSearch,
+                                    string on MongoDB.
                                     Refused when a value would not survive it
                     --names STYLE   keep (default): names and case as the source has
                                     them; convention: snake_case, PascalCase on
-                                    SQL Server
+                                    SQL Server, camelCase on MongoDB
                     --once          stop once the target has caught up
                     --copy-only     copy the tables and exit, without reading
                                     the source's changes
@@ -635,13 +640,18 @@ func runSync(ctx context.Context, g globals, rest []string, stdout io.Writer) er
 	if g.target == "" {
 		return usageError{"no target: pass --target or set SYNC_TARGET_URL"}
 	}
-	dst, dstDialect, err := dburl.Open(g.target)
-	if err != nil {
-		return fmt.Errorf("target: %w", err)
+	target := datasync.Options{TargetURL: g.target}
+	if !datasync.IsDocumentURL(g.target) {
+		dst, dstDialect, err := dburl.Open(g.target)
+		if err != nil {
+			return fmt.Errorf("target: %w", err)
+		}
+		defer dst.Close()
+		target = datasync.Options{Target: dst, TargetDialect: dstDialect}
 	}
-	defer dst.Close()
 	if drop {
-		opts := datasync.Options{Target: dst, TargetDialect: dstDialect, Job: g.job}
+		opts := target
+		opts.Job = g.job
 		if g.source != "" {
 			src, srcDialect, err := dburl.Open(g.source)
 			if err != nil {
@@ -660,7 +670,9 @@ func runSync(ctx context.Context, g globals, rest []string, stdout io.Writer) er
 		return nil
 	}
 	if status {
-		st, err := datasync.Status(ctx, datasync.Options{Target: dst, TargetDialect: dstDialect, Job: g.job})
+		opts := target
+		opts.Job = g.job
+		st, err := datasync.Status(ctx, opts)
 		if err != nil {
 			return err
 		}
@@ -687,7 +699,7 @@ func runSync(ctx context.Context, g globals, rest []string, stdout io.Writer) er
 	}
 	opts := datasync.Options{
 		Source: src, SourceDialect: srcDialect, SourceURL: g.source,
-		Target: dst, TargetDialect: dstDialect,
+		Target: target.Target, TargetDialect: target.TargetDialect, TargetURL: target.TargetURL,
 		Tables: tables, Job: g.job, Batch: g.batch, Names: names, Types: g.types, Once: g.once,
 		Progress: func(p datasync.Progress) {
 			switch {

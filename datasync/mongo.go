@@ -1,0 +1,319 @@
+package datasync
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/big"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+)
+
+// mongoStore writes to MongoDB: one collection per table, with the row's
+// primary key as _id.
+type mongoStore struct {
+	client  *mongo.Client
+	db      *mongo.Database
+	job     string
+	batch   int
+	types   map[*column]string
+	keys    map[*table][]int
+	ordered *options.BulkWriteOptionsBuilder
+}
+
+func openMongoStore(ctx context.Context, opts Options) (*mongoStore, error) {
+	u, err := url.Parse(opts.TargetURL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid URL: %w", redactURLError(err))
+	}
+	name := strings.TrimPrefix(u.Path, "/")
+	if name == "" {
+		return nil, errors.New("the MongoDB URL names no database: mongodb://host/database")
+	}
+	client, err := mongo.Connect(options.Client().ApplyURI(opts.TargetURL))
+	if err != nil {
+		return nil, err
+	}
+	if err := client.Ping(ctx, nil); err != nil {
+		_ = client.Disconnect(context.WithoutCancel(ctx))
+		return nil, err
+	}
+	return &mongoStore{
+		client: client, db: client.Database(name), job: opts.Job, batch: opts.Batch, keys: map[*table][]int{},
+		ordered: options.BulkWrite().SetOrdered(false),
+	}, nil
+}
+
+func (s *mongoStore) family() string { return "mongodb" }
+
+func (s *mongoStore) close() error { return s.client.Disconnect(context.Background()) }
+
+func (s *mongoStore) prepare(_ context.Context, _ *endpoint, opts Options, tables []*table) error {
+	rename(opts.Names, "mongodb", tables)
+	for _, t := range tables {
+		s.keys[t] = keyIndexes(t)
+	}
+	problems := docNameProblems(tables, func(n string) string { return n }, func(n string) string {
+		if strings.ContainsAny(n, "$\x00") || strings.HasPrefix(n, "system.") {
+			return fmt.Sprintf("%q is not a valid collection name; rename the table or pick it with --names", n)
+		}
+		return ""
+	}, func(n string) string {
+		switch {
+		case n == "_id":
+			return "_id holds the primary key in MongoDB; rename the column"
+		case strings.HasPrefix(n, "$") || strings.ContainsAny(n, ".\x00"):
+			return fmt.Sprintf("MongoDB field names cannot start with $ or hold a dot: %q; rename the column or use --names convention", n)
+		}
+		return ""
+	})
+	var more []string
+	s.types, more = docTypes(tables, opts.Types, func(typ string) error {
+		if typ != "string" {
+			return fmt.Errorf("MongoDB columns take --type string only, not %q", typ)
+		}
+		return nil
+	})
+	if problems = append(problems, more...); len(problems) > 0 {
+		return fmt.Errorf("cannot copy:\n  %s", strings.Join(problems, "\n  "))
+	}
+	return nil
+}
+
+func (s *mongoStore) createTables(context.Context, []*table) error { return nil }
+
+func (s *mongoStore) pageSize(*table) int { return s.batch }
+
+// value is column c's canonical value v as MongoDB keeps it.
+func (s *mongoStore) value(t *table, c *column, v any) (any, error) {
+	if v == nil {
+		return nil, nil
+	}
+	if s.types[c] == "string" {
+		return textOf(c.kind, v), nil
+	}
+	switch c.kind {
+	case kindInt16, kindInt32:
+		return int32(v.(int64)), nil
+	case kindDecimal:
+		if c.prec > 0 && c.prec <= 34 {
+			d, err := bson.ParseDecimal128(v.(string))
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", c.name, err)
+			}
+			return d, nil
+		}
+	case kindBytes:
+		return bson.Binary{Data: v.([]byte)}, nil
+	case kindDate, kindTimestamp, kindTimestampTZ:
+		tm := v.(time.Time)
+		if tm.Nanosecond()%int(time.Millisecond) != 0 {
+			return nil, fmt.Errorf("%s: %s is finer than the milliseconds a MongoDB date holds; copy it as text with --type %s.%s=string",
+				c.name, textOf(c.kind, tm), t.name, c.name)
+		}
+		return bson.NewDateTimeFromTime(tm), nil
+	case kindJSON:
+		d := json.NewDecoder(strings.NewReader(v.(string)))
+		d.UseNumber()
+		out, err := jsonToBSON(d)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", c.name, err)
+		}
+		return out, nil
+	}
+	return v, nil
+}
+
+// jsonToBSON reads the next JSON value from d, keeping the order of object
+// keys and every digit of a number: a number a double cannot hold exactly
+// becomes a Decimal128, or its text when that cannot hold it either.
+func jsonToBSON(d *json.Decoder) (any, error) {
+	tok, err := d.Token()
+	if err != nil {
+		return nil, err
+	}
+	switch x := tok.(type) {
+	case json.Delim:
+		if x == '[' {
+			arr := bson.A{}
+			for d.More() {
+				v, err := jsonToBSON(d)
+				if err != nil {
+					return nil, err
+				}
+				arr = append(arr, v)
+			}
+			_, err := d.Token()
+			return arr, err
+		}
+		doc := bson.D{}
+		for d.More() {
+			k, err := d.Token()
+			if err != nil {
+				return nil, err
+			}
+			v, err := jsonToBSON(d)
+			if err != nil {
+				return nil, err
+			}
+			doc = append(doc, bson.E{Key: k.(string), Value: v})
+		}
+		_, err := d.Token()
+		return doc, err
+	case json.Number:
+		if n, err := x.Int64(); err == nil {
+			return n, nil
+		}
+		f, ferr := x.Float64()
+		exact, _ := new(big.Rat).SetString(string(x))
+		back, _ := new(big.Rat).SetString(strconv.FormatFloat(f, 'g', -1, 64))
+		if ferr == nil && exact != nil && back != nil && exact.Cmp(back) == 0 {
+			return f, nil
+		}
+		if dec, err := bson.ParseDecimal128(string(x)); err == nil {
+			return dec, nil
+		}
+		return string(x), nil
+	}
+	return tok, nil
+}
+
+// docID is the _id of the document for a row with this canonical key: the
+// key's value, or a document of the key's columns.
+func (s *mongoStore) docID(t *table, key []any) (any, error) {
+	if len(key) == 1 {
+		return s.value(t, t.key[0], key[0])
+	}
+	id := make(bson.D, len(key))
+	for i, v := range key {
+		x, err := s.value(t, t.key[i], v)
+		if err != nil {
+			return nil, err
+		}
+		id[i] = bson.E{Key: t.key[i].out(), Value: x}
+	}
+	return id, nil
+}
+
+func (s *mongoStore) rowModels(t *table, page []any, models []mongo.WriteModel) ([]mongo.WriteModel, error) {
+	per := len(t.cols)
+	for at := 0; at < len(page); at += per {
+		id, err := s.docID(t, rowKey(s.keys[t], page, at))
+		if err != nil {
+			return nil, err
+		}
+		doc := make(bson.D, 0, per+1)
+		doc = append(doc, bson.E{Key: "_id", Value: id})
+		for i, c := range t.cols {
+			v, err := s.value(t, c, page[at+i])
+			if err != nil {
+				return nil, err
+			}
+			doc = append(doc, bson.E{Key: c.out(), Value: v})
+		}
+		models = append(models, mongo.NewReplaceOneModel().SetFilter(bson.D{{Key: "_id", Value: id}}).SetReplacement(doc).SetUpsert(true))
+	}
+	return models, nil
+}
+
+func (s *mongoStore) write(ctx context.Context, t *table, models []mongo.WriteModel) error {
+	if len(models) == 0 {
+		return nil
+	}
+	if _, err := s.db.Collection(t.out()).BulkWrite(ctx, models, s.ordered); err != nil {
+		return fmt.Errorf("%s: %w", t.name, err)
+	}
+	return nil
+}
+
+func (s *mongoStore) writePage(ctx context.Context, t *table, page []any, st state) error {
+	models, err := s.rowModels(t, page, nil)
+	if err != nil {
+		return err
+	}
+	if err := s.write(ctx, t, models); err != nil {
+		return err
+	}
+	key, err := encodedKey(st.lastKey)
+	if err != nil {
+		return err
+	}
+	return s.saveState(ctx, t.name, st.done, key, st.rows)
+}
+
+func (s *mongoStore) writeChanges(ctx context.Context, work []tableChanges, pos string, total int64) error {
+	for _, wk := range work {
+		if wk.empty {
+			if _, err := s.db.Collection(wk.t.out()).DeleteMany(ctx, bson.D{}); err != nil {
+				return fmt.Errorf("%s: %w", wk.t.name, err)
+			}
+		}
+		var models []mongo.WriteModel
+		for _, key := range wk.gone {
+			id, err := s.docID(wk.t, key)
+			if err != nil {
+				return fmt.Errorf("%s: %w", wk.t.name, err)
+			}
+			models = append(models, mongo.NewDeleteOneModel().SetFilter(bson.D{{Key: "_id", Value: id}}))
+		}
+		models, err := s.rowModels(wk.t, wk.rows, models)
+		if err != nil {
+			return fmt.Errorf("%s: %w", wk.t.name, err)
+		}
+		if err := s.write(ctx, wk.t, models); err != nil {
+			return err
+		}
+	}
+	return s.saveState(ctx, changesRow, false, pos, total)
+}
+
+func (s *mongoStore) saveState(ctx context.Context, tbl string, done bool, key any, rows int64) error {
+	doc := bson.D{
+		{Key: "job", Value: s.job}, {Key: "tbl", Value: tbl}, {Key: "done", Value: done},
+		{Key: "last_key", Value: key}, {Key: "row_count", Value: rows}, {Key: "updated_at", Value: time.Now().UTC()},
+	}
+	_, err := s.db.Collection(StateTable).ReplaceOne(ctx, bson.D{{Key: "_id", Value: checkpointID(s.job, tbl)}}, doc, options.Replace().SetUpsert(true))
+	return err
+}
+
+func (s *mongoStore) states(ctx context.Context) (map[string]state, error) {
+	cur, err := s.db.Collection(StateTable).Find(ctx, bson.D{{Key: "job", Value: s.job}})
+	if err != nil {
+		return nil, err
+	}
+	var docs []struct {
+		Tbl       string    `bson:"tbl"`
+		Done      bool      `bson:"done"`
+		LastKey   *string   `bson:"last_key"`
+		RowCount  int64     `bson:"row_count"`
+		UpdatedAt time.Time `bson:"updated_at"`
+	}
+	if err := cur.All(ctx, &docs); err != nil {
+		return nil, err
+	}
+	out := map[string]state{}
+	for _, d := range docs {
+		st := state{done: d.Done, rows: d.RowCount, updated: d.UpdatedAt.UTC()}
+		if d.LastKey != nil {
+			if d.Tbl == changesRow {
+				st.pos = *d.LastKey
+			} else if st.lastKey, err = decodeKey(*d.LastKey); err != nil {
+				return nil, err
+			}
+		}
+		out[d.Tbl] = st
+	}
+	return out, nil
+}
+
+func (s *mongoStore) forget(ctx context.Context) error {
+	_, err := s.db.Collection(StateTable).DeleteMany(ctx, bson.D{{Key: "job", Value: s.job}})
+	return err
+}

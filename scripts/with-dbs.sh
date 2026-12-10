@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Start throwaway database containers, export MIGRATE_TEST_*_URL for them
+# Start throwaway database containers (and Elasticsearch, OpenSearch and
+# MongoDB, which sync copies into), export MIGRATE_TEST_*_URL for them
 # and MIGRATE_TEST_*_CLI (a shell command that runs the engine's own client,
 # reading SQL from stdin), run the given command, then remove the containers.
 #
@@ -47,6 +48,11 @@ start MIGRATE_TEST_MARIADB_URL mariadb -e MARIADB_ROOT_PASSWORD=pw -p 127.0.0.1:
 start MIGRATE_TEST_SQLSERVER_URL mssql --platform linux/amd64 -e ACCEPT_EULA=Y -e "MSSQL_SA_PASSWORD=$MSSQL_PW" -e MSSQL_AGENT_ENABLED=true \
   -p 127.0.0.1::1433 mcr.microsoft.com/mssql/server:2022-latest
 start MIGRATE_TEST_TIDB_URL tidb -p 127.0.0.1::4000 pingcap/tidb:latest
+start MIGRATE_TEST_ELASTICSEARCH_URL es -e discovery.type=single-node -e xpack.security.enabled=false -e ES_JAVA_OPTS='-Xms512m -Xmx512m' \
+  -p 127.0.0.1::9200 docker.elastic.co/elasticsearch/elasticsearch:8.19.4
+start MIGRATE_TEST_OPENSEARCH_URL os -e discovery.type=single-node -e DISABLE_SECURITY_PLUGIN=true -e DISABLE_INSTALL_DEMO_CONFIG=true \
+  -e OPENSEARCH_JAVA_OPTS='-Xms512m -Xmx512m' -p 127.0.0.1::9200 opensearchproject/opensearch:3
+start MIGRATE_TEST_MONGODB_URL mongo -p 127.0.0.1::27017 mongo:8
 start MIGRATE_TEST_COCKROACH_URL crdb -p 127.0.0.1::26257 cockroachdb/cockroach:latest start-single-node --insecure
 
 if [ -z "${MIGRATE_TEST_POSTGRES_URL:-}" ]; then
@@ -79,6 +85,19 @@ if [ -z "${MIGRATE_TEST_COCKROACH_URL:-}" ]; then
   wait_for crdb ./cockroach sql --insecure -e 'SELECT 1'
   export MIGRATE_TEST_COCKROACH_URL="cockroachdb://root@127.0.0.1:$(port crdb 26257)/defaultdb?sslmode=disable"
   export MIGRATE_TEST_COCKROACH_CLI="docker exec -i migrate-test-crdb-$$ ./cockroach sql --insecure -d defaultdb"
+fi
+
+if [ -z "${MIGRATE_TEST_ELASTICSEARCH_URL:-}" ]; then
+  wait_cmd es curl -sf "http://127.0.0.1:$(port es 9200)/_cluster/health?wait_for_status=yellow&timeout=1s"
+  export MIGRATE_TEST_ELASTICSEARCH_URL="elasticsearch://127.0.0.1:$(port es 9200)"
+fi
+if [ -z "${MIGRATE_TEST_OPENSEARCH_URL:-}" ]; then
+  wait_cmd os curl -sf "http://127.0.0.1:$(port os 9200)/_cluster/health?wait_for_status=yellow&timeout=1s"
+  export MIGRATE_TEST_OPENSEARCH_URL="opensearch://127.0.0.1:$(port os 9200)"
+fi
+if [ -z "${MIGRATE_TEST_MONGODB_URL:-}" ]; then
+  wait_for mongo mongosh --quiet --eval 'db.runCommand({ping: 1})'
+  export MIGRATE_TEST_MONGODB_URL="mongodb://127.0.0.1:$(port mongo 27017)"
 fi
 
 export MIGRATE_TEST_REQUIRE_ALL=1

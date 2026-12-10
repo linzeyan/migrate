@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>migrate — versioned SQL migrations for Go</title>
-<meta name="description" content="A Go library and CLI for versioned SQL migrations: batches you can roll back, no dirty state, Go migrations, migrations generated from a schema diff, and table sync between SQLite, PostgreSQL, MySQL, MariaDB and SQL Server.">
+<meta name="description" content="A Go library and CLI for versioned SQL migrations: batches you can roll back, no dirty state, Go migrations, migrations generated from a schema diff, and table sync between SQLite, PostgreSQL, MySQL, MariaDB and SQL Server, or into Elasticsearch, OpenSearch and MongoDB.">
 <link rel="icon" href="migrate.svg" type="image/svg+xml">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -350,6 +350,7 @@ created migrations/20261209100000_add_posts.sql</code></pre>
             <li>A value the target can't hold stops the copy with the row named. Nothing is rounded, cut short or turned into <code>?</code>.</li>
             <li>Names keep their spelling and case, or take the target's style with <code>--names convention</code>. <code>--type users.age=smallint</code> picks a type and checks every value first.</li>
             <li><code>--once</code> stops when the target has caught up, for cron. <code>sync drop --source</code> removes the slot, capture or triggers sync added.</li>
+            <li>Point <code>--target</code> at <code>elasticsearch://</code>, <code>opensearch://</code> or <code>mongodb://</code> to fill an index or collection per table, a document per row keyed by its primary key. Changes flow one way only.</li>
           </ul>
         </div>
         <div class="stack">

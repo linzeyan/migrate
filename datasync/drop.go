@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"maps"
+	"slices"
 	"time"
 )
 
@@ -18,18 +20,17 @@ func Drop(ctx context.Context, opts Options) error {
 	if opts.Job == "" {
 		opts.Job = DefaultJob
 	}
-	dst, err := open(ctx, opts.Target, opts.TargetDialect)
+	dst, err := openStore(ctx, opts)
 	if err != nil {
 		return fmt.Errorf("target: %w", err)
 	}
-	defer dst.conn.Close()
-	ok, err := tableExists(ctx, dst, StateTable)
-	if err != nil || !ok {
-		return err
-	}
-	states, err := loadStates(ctx, dst, opts.Job)
+	defer func() { _ = dst.close() }()
+	states, err := dst.states(ctx)
 	if err != nil {
-		return err
+		return fmt.Errorf("target: %w", err)
+	}
+	if len(states) == 0 {
+		return nil
 	}
 	if opts.Source != nil {
 		src, err := open(ctx, opts.Source, opts.SourceDialect)
@@ -49,8 +50,7 @@ func Drop(ctx context.Context, opts Options) error {
 			}
 		}
 	}
-	_, err = dst.conn.ExecContext(ctx, `DELETE FROM `+quoteIdent(dst.family, StateTable)+` WHERE job = `+placeholder(dst.family, 1), opts.Job)
-	return err
+	return dst.forget(ctx)
 }
 
 // release removes what a feed added to the source for a job at pos.
@@ -163,41 +163,22 @@ func Status(ctx context.Context, opts Options) (JobStatus, error) {
 		opts.Job = DefaultJob
 	}
 	out := JobStatus{Job: opts.Job}
-	dst, err := open(ctx, opts.Target, opts.TargetDialect)
+	dst, err := openStore(ctx, opts)
 	if err != nil {
 		return out, err
 	}
-	defer dst.conn.Close()
-	if ok, err := tableExists(ctx, dst, StateTable); err != nil || !ok {
-		return out, err
-	}
-	rows, err := dst.conn.QueryContext(ctx, `SELECT tbl, done, last_key, row_count, updated_at FROM `+quoteIdent(dst.family, StateTable)+
-		` WHERE job = `+placeholder(dst.family, 1)+` ORDER BY tbl`, opts.Job)
+	defer func() { _ = dst.close() }()
+	states, err := dst.states(ctx)
 	if err != nil {
 		return out, err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var tbl string
-		var done, updated any
-		var key sql.NullString
-		var n int64
-		if err := rows.Scan(&tbl, &done, &key, &n, &updated); err != nil {
-			return out, err
-		}
-		at, err := normalize(kindTimestampTZ, updated)
-		if err != nil {
-			return out, err
-		}
+	for _, tbl := range slices.Sorted(maps.Keys(states)) {
+		st := states[tbl]
 		if tbl == changesRow {
-			out.Following, out.Position, out.Changes, out.ChangesUpdated = true, key.String, n, at.(time.Time)
+			out.Following, out.Position, out.Changes, out.ChangesUpdated = true, st.pos, st.rows, st.updated
 			continue
 		}
-		b, err := toBool(done)
-		if err != nil {
-			return out, err
-		}
-		out.Tables = append(out.Tables, TableStatus{Table: tbl, Rows: n, Done: b.(bool), Updated: at.(time.Time)})
+		out.Tables = append(out.Tables, TableStatus{Table: tbl, Rows: st.rows, Done: st.done, Updated: st.updated})
 	}
-	return out, rows.Err()
+	return out, nil
 }

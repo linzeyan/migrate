@@ -2,7 +2,6 @@ package datasync
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"slices"
@@ -79,7 +78,7 @@ func newFeed(ctx context.Context, src *endpoint, opts Options, tables []*table, 
 	return nil, fmt.Errorf("following the changes of %s is not supported", src.family)
 }
 
-func follow(ctx context.Context, src, dst *endpoint, f feed, writers map[*table]*writer, opts Options, from state) error {
+func follow(ctx context.Context, src *endpoint, dst store, f feed, opts Options, from state) error {
 	until := ""
 	if opts.Once {
 		var err error
@@ -89,7 +88,7 @@ func follow(ctx context.Context, src, dst *endpoint, f feed, writers map[*table]
 	}
 	total := from.rows
 	err := f.read(ctx, from.pos, until, opts.Batch, func(b changeBatch) error {
-		n, err := applyChanges(context.WithoutCancel(ctx), src, dst, writers, b, opts, total)
+		n, err := applyChanges(context.WithoutCancel(ctx), src, dst, b, opts, total)
 		if err != nil {
 			return err
 		}
@@ -104,26 +103,21 @@ func follow(ctx context.Context, src, dst *endpoint, f feed, writers map[*table]
 
 // applyChanges reads the current version of every changed row from the
 // source and writes it to the target, deleting the rows the source no
-// longer has, in one transaction with the batch's position.
-func applyChanges(ctx context.Context, src, dst *endpoint, writers map[*table]*writer, b changeBatch, opts Options, total int64) (int64, error) {
-	type work struct {
-		w          *writer
-		keys, gone [][]any
-		rows       []any
-		truncate   bool
-	}
-	var order []*work
-	byTable := map[*table]*work{}
+// longer has, together with the batch's position.
+func applyChanges(ctx context.Context, src *endpoint, dst store, b changeBatch, opts Options, total int64) (int64, error) {
+	var work []tableChanges
+	keys := map[*table][][]any{}
+	byTable := map[*table]int{}
 	seen := map[string]bool{}
 	for _, c := range b.changes {
+		i, ok := byTable[c.t]
+		if !ok {
+			i = len(work)
+			byTable[c.t] = i
+			work = append(work, tableChanges{t: c.t})
+		}
 		if c.key == nil {
-			wk := byTable[c.t]
-			if wk == nil {
-				wk = &work{w: writers[c.t]}
-				byTable[c.t] = wk
-				order = append(order, wk)
-			}
-			wk.truncate = true
+			work[i].empty = true
 			continue
 		}
 		id := c.t.name + "\x00" + fmt.Sprintf("%#v", c.key)
@@ -131,44 +125,23 @@ func applyChanges(ctx context.Context, src, dst *endpoint, writers map[*table]*w
 			continue
 		}
 		seen[id] = true
-		wk := byTable[c.t]
-		if wk == nil {
-			wk = &work{w: writers[c.t]}
-			byTable[c.t] = wk
-			order = append(order, wk)
-		}
-		wk.keys = append(wk.keys, c.key)
+		keys[c.t] = append(keys[c.t], c.key)
 	}
 	var n int64
-	for _, wk := range order {
+	for i := range work {
+		wk := &work[i]
 		var err error
-		if wk.rows, wk.gone, err = refetch(ctx, src, wk.w.t, wk.keys); err != nil {
-			return 0, fmt.Errorf("source %s: %w", wk.w.t.name, err)
+		if wk.rows, wk.gone, err = refetch(ctx, src, wk.t, keys[wk.t]); err != nil {
+			return 0, fmt.Errorf("source %s: %w", wk.t.name, err)
 		}
-		n += int64(len(wk.keys))
+		n += int64(len(keys[wk.t]))
 	}
-	err := inTx(ctx, dst, func(tx *sql.Tx) error {
-		for _, wk := range order {
-			if wk.truncate {
-				if _, err := tx.ExecContext(ctx, "DELETE FROM "+quoteIdent(dst.family, wk.w.t.out())); err != nil {
-					return fmt.Errorf("%s: %w", wk.w.t.name, err)
-				}
-			}
-			if err := wk.w.delete(ctx, tx, wk.gone); err != nil {
-				return fmt.Errorf("%s: %w", wk.w.t.name, err)
-			}
-			if err := wk.w.upsert(ctx, tx, wk.rows); err != nil {
-				return fmt.Errorf("%s: %w", wk.w.t.name, err)
-			}
-		}
-		return saveState(ctx, tx, dst, opts.Job, changesRow, false, b.pos, total+n)
-	})
-	if err != nil {
+	if err := dst.writeChanges(ctx, work, b.pos, total+n); err != nil {
 		return 0, err
 	}
 	if opts.Progress != nil {
-		for _, wk := range order {
-			opts.Progress(Progress{Table: wk.w.t.name, Changes: len(wk.keys), Emptied: wk.truncate})
+		for _, wk := range work {
+			opts.Progress(Progress{Table: wk.t.name, Changes: len(keys[wk.t]), Emptied: wk.empty})
 		}
 	}
 	return n, nil
