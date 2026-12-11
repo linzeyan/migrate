@@ -29,7 +29,9 @@ type binlogFeed struct {
 }
 
 type binlogTable struct {
-	t      *table
+	t *table
+	// db is the table's database.
+	db     string
 	keyIdx []int
 	// keyFix turns a key value from the log into one the server compares
 	// equal to the stored key.
@@ -94,12 +96,15 @@ func newBinlogFeed(ctx context.Context, src *endpoint, opts Options, tables []*t
 		Logger:                  slog.New(slog.DiscardHandler),
 	}
 	for _, t := range tables {
-		bt := &binlogTable{t: t}
+		bt := &binlogTable{t: t, db: t.schema}
+		if bt.db == "" {
+			bt.db = f.db
+		}
 		for _, k := range t.key {
 			bt.keyIdx = append(bt.keyIdx, indexOf(t.sourceCols(), k))
 			bt.keyFix = append(bt.keyFix, binlogKeyFix(k))
 		}
-		f.tables[t.name] = bt
+		f.tables[bt.db+"\x00"+t.name] = bt
 	}
 	return f, nil
 }
@@ -363,8 +368,8 @@ func (f *binlogFeed) read(ctx context.Context, from, until string, batch int, ap
 			cur = binlogPos{string(e.NextLogName), uint32(e.Position)}
 			atBoundary = true
 		case *replication.RowsEvent:
-			bt := f.tables[string(e.Table.Table)]
-			if bt == nil || string(e.Table.Schema) != f.db {
+			bt := f.tables[string(e.Table.Schema)+"\x00"+string(e.Table.Table)]
+			if bt == nil {
 				break
 			}
 			if n := int(e.ColumnCount); n != len(bt.t.sourceCols()) {
@@ -401,7 +406,7 @@ func (f *binlogFeed) read(ctx context.Context, from, until string, batch int, ap
 				if schema == "" {
 					schema = string(e.Schema)
 				}
-				if bt := f.tables[name]; bt != nil && schema == f.db {
+				if bt := f.tables[schema+"\x00"+name]; bt != nil {
 					b.add(change{t: bt.t})
 					break
 				}
@@ -409,7 +414,7 @@ func (f *binlogFeed) read(ctx context.Context, from, until string, batch int, ap
 			var tables []*table
 			for _, bt := range f.tables {
 				tables = append(tables, bt.t)
-				if replacesTable(q, string(e.Schema), f.db, bt.t.name) {
+				if replacesTable(q, string(e.Schema), bt.db, bt.t.name) {
 					return lostCapture(bt.t)
 				}
 			}

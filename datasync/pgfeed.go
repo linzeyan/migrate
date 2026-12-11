@@ -63,13 +63,43 @@ func newPGFeed(ctx context.Context, src *endpoint, opts Options, tables []*table
 	return f, nil
 }
 
+// schemaOf is the schema of t on the source.
+func (f *pgFeed) schemaOf(t *table) string {
+	if t.schema != "" {
+		return t.schema
+	}
+	return f.schema
+}
+
 func (f *pgFeed) qualified(t *table) string {
-	return quoteIdent("postgres", f.schema) + "." + quoteIdent("postgres", t.name)
+	return tableRef("postgres", f.schemaOf(t), t.name)
+}
+
+// published says which of the feed's tables the publication pub holds.
+func (f *pgFeed) published(ctx context.Context, pub string) (map[*table]bool, error) {
+	rows, err := f.src.conn.QueryContext(ctx, `SELECT schemaname, tablename FROM pg_publication_tables WHERE pubname = $1`, pub)
+	if err != nil {
+		return nil, err
+	}
+	have := map[*table]bool{}
+	for rows.Next() {
+		var schema, name string
+		if err := rows.Scan(&schema, &name); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		for _, t := range f.tables {
+			if f.schemaOf(t) == schema && t.name == name {
+				have[t] = true
+			}
+		}
+	}
+	return have, closeRows(rows)
 }
 
 // publish creates the job's publication, or adds the tables it lacks.
 func (f *pgFeed) publish(ctx context.Context, copied func(*table) bool) error {
-	have, err := queryStrings(ctx, f.src.conn, `SELECT tablename FROM pg_publication_tables WHERE pubname = $1 AND schemaname = $2`, f.slot, f.schema)
+	have, err := f.published(ctx, f.slot)
 	if err != nil {
 		return err
 	}
@@ -79,7 +109,7 @@ func (f *pgFeed) publish(ctx context.Context, copied func(*table) bool) error {
 	}
 	var add []string
 	for _, t := range f.tables {
-		if !slices.Contains(have, t.name) {
+		if !have[t] {
 			if exists && copied(t) {
 				return lostCapture(t)
 			}
@@ -105,14 +135,29 @@ func (f *pgFeed) check(ctx context.Context, pos string, copied func(*table) bool
 	if err != nil {
 		problems = append(problems, "open a replication connection (needs the REPLICATION attribute and a pg_hba.conf line for replication): "+err.Error())
 	}
-	names := make([]string, len(f.tables))
-	for i, t := range f.tables {
-		names[i] = t.name
-	}
-	others, err := queryStrings(ctx, f.src.conn, `SELECT tablename FROM pg_tables WHERE schemaname = $1 AND tablename = ANY($2)
-		AND tableowner <> current_user AND NOT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) ORDER BY tablename`, f.schema, names)
+	in := schemas(f.tables, f.schemaOf)
+	rows, err := f.src.conn.QueryContext(ctx, `SELECT schemaname, tablename FROM pg_tables WHERE schemaname = ANY($1)
+		AND tableowner <> current_user AND NOT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user)`, in)
 	if err != nil {
 		return append(problems, err.Error())
+	}
+	foreign := map[string]bool{}
+	for rows.Next() {
+		var schema, name string
+		if err := rows.Scan(&schema, &name); err != nil {
+			rows.Close()
+			return append(problems, err.Error())
+		}
+		foreign[schema+"\x00"+name] = true
+	}
+	if err := closeRows(rows); err != nil {
+		return append(problems, err.Error())
+	}
+	var others []string
+	for _, t := range f.tables {
+		if foreign[f.schemaOf(t)+"\x00"+t.name] {
+			others = append(others, t.id())
+		}
 	}
 	if len(others) > 0 {
 		problems = append(problems, "publishing a table needs owning it, and the user does not own "+strings.Join(others, ", "))
@@ -131,12 +176,12 @@ func (f *pgFeed) check(ctx context.Context, pos string, copied func(*table) bool
 	if !exists {
 		problems = append(problems, "the job's replication slot "+slot+" is gone; run sync drop for the job and copy again")
 	}
-	have, err := queryStrings(ctx, f.src.conn, `SELECT tablename FROM pg_publication_tables WHERE pubname = $1 AND schemaname = $2`, slot, f.schema)
+	have, err := f.published(ctx, slot)
 	if err != nil {
 		return append(problems, err.Error())
 	}
 	for _, t := range f.tables {
-		if copied(t) && !slices.Contains(have, t.name) {
+		if copied(t) && !have[t] {
 			problems = append(problems, lostCapture(t).Error())
 		}
 	}
@@ -292,8 +337,8 @@ func (f *pgFeed) read(ctx context.Context, from, until string, batch int, apply 
 		}
 		switch m := msg.(type) {
 		case *pglogrepl.RelationMessage:
-			i := slices.IndexFunc(f.tables, func(t *table) bool { return t.name == m.RelationName })
-			if m.Namespace != f.schema || i < 0 {
+			i := slices.IndexFunc(f.tables, func(t *table) bool { return f.schemaOf(t) == m.Namespace && t.name == m.RelationName })
+			if i < 0 {
 				ignored[m.RelationID] = true
 				break
 			}

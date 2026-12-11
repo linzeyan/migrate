@@ -222,3 +222,80 @@ func TestRuleKeysWithSchemas(t *testing.T) {
 		}
 	}
 }
+
+// TestSyncSeveralSchemas follows two schemas that each have an orders
+// table in one job: a change to either must reach its own target table,
+// PostgreSQL must read both through a single replication slot, SQL Server
+// must give the two same-named tables a capture instance each, and Drop
+// must remove all of it from the source.
+func TestSyncSeveralSchemas(t *testing.T) {
+	pairs := [][2]string{{"postgres", "sqlite"}, {"mysql", "postgres"}, {"sqlserver", "sqlite"}, {"postgres", "sqlserver"}}
+	for _, p := range pairs {
+		t.Run(p[0]+"_to_"+p[1], func(t *testing.T) {
+			src, dst := openSource(t, p[0]), testdb.Open(t, p[1])
+			a, b := twoSchemaSource(t, src, dst)
+			ctx := context.Background()
+			opts := syncOpts(src, dst, 10)
+			opts.Schemas = []string{a, b}
+			opts.Rename = map[string]string{"orders.note": "memo"}
+			drop := Options{Target: dst.DB, TargetDialect: dst.Dialect, Source: src.DB, SourceDialect: src.Dialect}
+			t.Cleanup(func() { _ = Drop(ctx, drop) })
+			if err := Sync(ctx, opts); err != nil {
+				t.Fatal(err)
+			}
+			exec(t, src, `INSERT INTO `+a+`.orders (id, note) VALUES (5, 'a5')`, `DELETE FROM `+a+`.orders WHERE id = 2`,
+				`UPDATE `+b+`.orders SET note = 'b1x' WHERE id = 1`)
+			if err := Sync(ctx, opts); err != nil {
+				t.Fatal(err)
+			}
+			if got := holds(t, dst, schemaTable(dst, a)); !slices.Equal(got, []string{"1:a1", "5:a5"}) {
+				t.Fatalf("%s.orders holds %v, want 1:a1 5:a5", a, got)
+			}
+			if got := holds(t, dst, schemaTable(dst, b)); !slices.Equal(got, []string{"1:b1x", "3:b3"}) {
+				t.Fatalf("%s.orders holds %v, want 1:b1x 3:b3", b, got)
+			}
+
+			switch fam(src) {
+			case "postgres":
+				var slots, published int
+				if err := src.DB.QueryRow(`SELECT COUNT(*) FROM pg_replication_slots WHERE slot_name IN
+					(SELECT pubname FROM pg_publication_tables WHERE schemaname IN ($1, $2))`, a, b).Scan(&slots); err != nil {
+					t.Fatal(err)
+				}
+				if err := src.DB.QueryRow(`SELECT COUNT(*) FROM pg_publication_tables WHERE schemaname IN ($1, $2)`, a, b).Scan(&published); err != nil {
+					t.Fatal(err)
+				}
+				if slots != 1 || published != 2 {
+					t.Fatalf("%d replication slots publish %d tables of the two schemas; want 1 slot with both", slots, published)
+				}
+			case "sqlserver":
+				var n int
+				if err := src.DB.QueryRow(`SELECT COUNT(DISTINCT capture_instance) FROM cdc.change_tables
+					WHERE source_object_id IN (OBJECT_ID(@p1), OBJECT_ID(@p2))`, a+".orders", b+".orders").Scan(&n); err != nil {
+					t.Fatal(err)
+				}
+				if n != 2 {
+					t.Fatalf("the two orders tables have %d capture instances, want one each", n)
+				}
+			}
+
+			slot, _, _ := strings.Cut(status(t, dst).Position, "@")
+			added := func() []string {
+				l := leftovers(t, src)
+				if fam(src) == "postgres" {
+					l = slices.DeleteFunc(l, func(n string) bool { return n != slot })
+				}
+				return l
+			}
+			if fam(src) != "mysql" && len(added()) == 0 {
+				t.Fatal("found nothing Sync added to the source; the check below proves nothing")
+			}
+			if err := Drop(ctx, drop); err != nil {
+				t.Fatal(err)
+			}
+			if l := added(); len(l) != 0 {
+				t.Fatalf("left on the source after drop: %v", l)
+			}
+		})
+	}
+}

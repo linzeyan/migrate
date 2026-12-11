@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -87,27 +88,52 @@ func release(ctx context.Context, src *endpoint, pos string, tables []string) er
 		}
 		return exec(`DROP PUBLICATION IF EXISTS ` + q(slot))
 	case "sqlserver":
-		for _, t := range append(tables, MarkerTable) {
-			if t == MarkerTable {
-				var others int
-				if err := src.conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM cdc.change_tables WHERE LEFT(capture_instance, @p1) = @p2 AND capture_instance <> @p3`,
-					len(StateTable)+1, StateTable+"_", captureName(MarkerTable, 0)).Scan(&others); err != nil {
-					return err
+		current := schemaOf(ctx, src)
+		marker := &table{name: MarkerTable}
+		type captured struct{ inst, schema, name string }
+		var all []captured
+		rows, err := src.conn.QueryContext(ctx, `SELECT capture_instance, OBJECT_SCHEMA_NAME(source_object_id), OBJECT_NAME(source_object_id) FROM cdc.change_tables`)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var c captured
+			if err := rows.Scan(&c.inst, &c.schema, &c.name); err != nil {
+				rows.Close()
+				return err
+			}
+			all = append(all, c)
+		}
+		if err := closeRows(rows); err != nil {
+			return err
+		}
+		ours := func(c captured) bool {
+			for _, t := range []*table{{name: c.name}, {schema: c.schema, name: c.name}} {
+				if t.schema == "" && c.schema != current || !slices.Contains(tables, t.id()) {
+					continue
 				}
-				if others > 0 {
-					return nil
+				if c.inst == captureName(t, 0) || c.inst == captureName(t, 1) {
+					return true
 				}
 			}
-			for _, inst := range []string{captureName(t, 0), captureName(t, 1)} {
-				var n int
-				if err := src.conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM cdc.change_tables WHERE capture_instance = @p1`, inst).Scan(&n); err != nil {
-					return err
+			return false
+		}
+		others := 0
+		for _, c := range all {
+			if ours(c) {
+				if err := exec(`EXEC sys.sp_cdc_disable_table @source_schema = @p1, @source_name = @p2, @capture_instance = @p3`, c.schema, c.name, c.inst); err != nil {
+					return fmt.Errorf("stop capturing %s.%s: %w", c.schema, c.name, err)
 				}
-				if n > 0 {
-					if err := exec(`EXEC sys.sp_cdc_disable_table @source_schema = @p1, @source_name = @p2, @capture_instance = @p3`, schemaOf(ctx, src), t, inst); err != nil {
-						return fmt.Errorf("stop capturing %s: %w", t, err)
-					}
-				}
+			} else if strings.HasPrefix(c.inst, StateTable+"_") && c.inst != captureName(marker, 0) {
+				others++
+			}
+		}
+		if others > 0 {
+			return nil
+		}
+		if slices.ContainsFunc(all, func(c captured) bool { return c.inst == captureName(marker, 0) }) {
+			if err := exec(`EXEC sys.sp_cdc_disable_table @source_schema = @p1, @source_name = @p2, @capture_instance = @p3`, current, MarkerTable, captureName(marker, 0)); err != nil {
+				return fmt.Errorf("stop capturing %s: %w", MarkerTable, err)
 			}
 		}
 		return exec(`IF OBJECT_ID(QUOTENAME(SCHEMA_NAME()) + '.` + MarkerTable + `') IS NOT NULL DROP TABLE ` + MarkerTable)

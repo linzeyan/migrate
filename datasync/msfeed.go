@@ -61,7 +61,7 @@ func (f *msFeed) check(ctx context.Context, pos string, copied func(*table) bool
 		problems = append(problems, "change data capture is off for this database, and turning it on needs sysadmin")
 	}
 	for _, t := range f.tables {
-		inst, err := f.instance(ctx, quoteIdent("sqlserver", t.name))
+		inst, err := f.instance(ctx, t)
 		if err != nil {
 			return append(problems, err.Error())
 		}
@@ -69,9 +69,9 @@ func (f *msFeed) check(ctx context.Context, pos string, copied func(*table) bool
 		case inst == "" && pos != "" && copied(t):
 			problems = append(problems, lostCapture(t).Error())
 		case inst == "" && owner.Int64 != 1 && sysadmin.Int64 != 1:
-			problems = append(problems, t.name+": capturing its changes needs db_owner")
+			problems = append(problems, t.id()+": capturing its changes needs db_owner")
 		case inst == "":
-			if err := f.checkLOBLimit(ctx, t.name); err != nil {
+			if err := f.checkLOBLimit(ctx, t); err != nil {
 				problems = append(problems, err.Error())
 			}
 		}
@@ -101,12 +101,12 @@ func (f *msFeed) enable(ctx context.Context, copied func(*table) bool) error {
 		return fmt.Errorf("create %s: %w", MarkerTable, err)
 	}
 	var err2 error
-	if f.markerInst, err2 = f.capture(ctx, MarkerTable); err2 != nil {
+	if f.markerInst, err2 = f.capture(ctx, &table{name: MarkerTable}); err2 != nil {
 		return err2
 	}
 	for _, t := range f.tables {
 		if copied(t) {
-			inst, err := f.instance(ctx, quoteIdent("sqlserver", t.name))
+			inst, err := f.instance(ctx, t)
 			if err != nil {
 				return err
 			}
@@ -132,7 +132,7 @@ func (f *msFeed) enable(ctx context.Context, copied func(*table) bool) error {
 				continue
 			}
 		}
-		inst, err := f.capture(ctx, t.name)
+		inst, err := f.capture(ctx, t)
 		if err != nil {
 			return err
 		}
@@ -143,25 +143,32 @@ func (f *msFeed) enable(ctx context.Context, copied func(*table) bool) error {
 
 // capture returns the capture instance of a table, enabling change data
 // capture for it when it has none.
-func (f *msFeed) capture(ctx context.Context, table string) (string, error) {
-	name := quoteIdent("sqlserver", table)
-	inst, err := f.instance(ctx, name)
+func (f *msFeed) capture(ctx context.Context, t *table) (string, error) {
+	inst, err := f.instance(ctx, t)
 	if err != nil || inst != "" {
 		return inst, err
 	}
-	if err := f.checkLOBLimit(ctx, table); err != nil {
+	if err := f.checkLOBLimit(ctx, t); err != nil {
 		return "", err
 	}
-	if err := f.enableTable(ctx, table, captureName(table, 0)); err != nil {
+	if err := f.enableTable(ctx, t, captureName(t, 0)); err != nil {
 		return "", err
 	}
-	return f.instance(ctx, name)
+	return f.instance(ctx, t)
 }
 
-func (f *msFeed) enableTable(ctx context.Context, table, inst string) error {
+// schemaOf is the schema of t on the source.
+func (f *msFeed) schemaOf(ctx context.Context, t *table) string {
+	if t.schema != "" {
+		return t.schema
+	}
+	return schemaOf(ctx, f.src)
+}
+
+func (f *msFeed) enableTable(ctx context.Context, t *table, inst string) error {
 	if _, err := f.src.conn.ExecContext(ctx, `EXEC sys.sp_cdc_enable_table @source_schema = @p1, @source_name = @p2, @role_name = NULL, @capture_instance = @p3`,
-		schemaOf(ctx, f.src), table, inst); err != nil {
-		return fmt.Errorf("enable change data capture for %s: %w", table, err)
+		f.schemaOf(ctx, t), t.name, inst); err != nil {
+		return fmt.Errorf("enable change data capture for %s: %w", t.id(), err)
 	}
 	return nil
 }
@@ -175,24 +182,24 @@ func (f *msFeed) recapture(ctx context.Context, t *table) error {
 	if err := f.reset(t); err != nil {
 		return err
 	}
-	if err := f.checkLOBLimit(ctx, t.name); err != nil {
+	if err := f.checkLOBLimit(ctx, t); err != nil {
 		return err
 	}
-	old, err := f.instance(ctx, quoteIdent("sqlserver", t.name))
+	old, err := f.instance(ctx, t)
 	if err != nil {
 		return err
 	}
-	next := captureName(t.name, 0)
+	next := captureName(t, 0)
 	if old == next {
-		next = captureName(t.name, 1)
+		next = captureName(t, 1)
 	}
-	if err := f.enableTable(ctx, t.name, next); err != nil {
+	if err := f.enableTable(ctx, t, next); err != nil {
 		return err
 	}
-	if old == captureName(t.name, 0) || old == captureName(t.name, 1) {
+	if old == captureName(t, 0) || old == captureName(t, 1) {
 		if _, err := f.src.conn.ExecContext(ctx, `EXEC sys.sp_cdc_disable_table @source_schema = @p1, @source_name = @p2, @capture_instance = @p3`,
-			schemaOf(ctx, f.src), t.name, old); err != nil {
-			return fmt.Errorf("stop capturing %s with %s: %w", t.name, old, err)
+			f.schemaOf(ctx, t), t.name, old); err != nil {
+			return fmt.Errorf("stop capturing %s with %s: %w", t.id(), old, err)
 		}
 	}
 	f.inst[t] = next
@@ -201,8 +208,14 @@ func (f *msFeed) recapture(ctx context.Context, t *table) error {
 
 // captureName names the capture instances Sync creates, so that Drop can
 // tell them from ones it found: n is 0, or 1 for the second instance
-// change data capture allows a table, which recapture alternates with.
-func captureName(table string, n int) string {
+// change data capture allows a table, which recapture alternates with. A
+// table of Options.Schemas has its schema in the name, as tables of the
+// same name in two schemas each have one.
+func captureName(t *table, n int) string {
+	table := t.name
+	if t.schema != "" {
+		table = t.schema + "_" + t.name
+	}
 	name, suffix := StateTable+"_"+table, ""
 	if n > 0 {
 		suffix = fmt.Sprintf("#%d", n+1)
@@ -220,10 +233,10 @@ func schemaOf(ctx context.Context, e *endpoint) string {
 	return s
 }
 
-func (f *msFeed) instance(ctx context.Context, name string) (string, error) {
+func (f *msFeed) instance(ctx context.Context, t *table) (string, error) {
 	var inst sql.NullString
 	err := f.src.conn.QueryRowContext(ctx, `SELECT TOP (1) capture_instance FROM cdc.change_tables
-		WHERE source_object_id = OBJECT_ID(QUOTENAME(SCHEMA_NAME()) + '.' + @p1) ORDER BY create_date DESC`, name).Scan(&inst)
+		WHERE source_object_id = OBJECT_ID(QUOTENAME(@p1) + '.' + QUOTENAME(@p2)) ORDER BY create_date DESC`, f.schemaOf(ctx, t), t.name).Scan(&inst)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
@@ -233,7 +246,7 @@ func (f *msFeed) instance(ctx context.Context, name string) (string, error) {
 // checkLOBLimit refuses to capture a table with large-value columns while
 // the server's 'max text repl size' would make writes of longer values to
 // it fail once it is captured.
-func (f *msFeed) checkLOBLimit(ctx context.Context, table string) error {
+func (f *msFeed) checkLOBLimit(ctx context.Context, t *table) error {
 	var limit int64
 	if err := f.src.conn.QueryRowContext(ctx, `SELECT CAST(value_in_use AS bigint) FROM sys.configurations WHERE name = 'max text repl size (B)'`).Scan(&limit); err != nil {
 		return err
@@ -242,22 +255,17 @@ func (f *msFeed) checkLOBLimit(ctx context.Context, table string) error {
 		return nil
 	}
 	var cols []string
-	for _, t := range f.tables {
-		if t.name != table {
-			continue
-		}
-		for _, c := range t.sourceCols() {
-			n := strings.ToLower(c.native)
-			if strings.HasSuffix(n, "(max)") || n == "text" || n == "ntext" || n == "image" || n == "xml" {
-				cols = append(cols, c.name)
-			}
+	for _, c := range t.sourceCols() {
+		n := strings.ToLower(c.native)
+		if strings.HasSuffix(n, "(max)") || n == "text" || n == "ntext" || n == "image" || n == "xml" {
+			cols = append(cols, c.name)
 		}
 	}
 	if len(cols) == 0 {
 		return nil
 	}
 	return fmt.Errorf("%s: once change data capture is on, writing a value longer than %d bytes to %s fails, as the server's 'max text repl size' is %d; "+
-		"run EXEC sp_configure 'max text repl size', -1; RECONFIGURE first", table, limit, strings.Join(cols, ", "), limit)
+		"run EXEC sp_configure 'max text repl size', -1; RECONFIGURE first", t.id(), limit, strings.Join(cols, ", "), limit)
 }
 
 // logEnd is the LSN the database's log ends at now.
@@ -393,7 +401,7 @@ func (f *msFeed) checkRetention(ctx context.Context, pos []byte) error {
 			return err
 		}
 		if bytes.Compare(low, pos) > 0 && at.Valid && at.Time.After(created) {
-			return fmt.Errorf("%s: the changes after this job's position were already cleaned up by change data capture's retention; sync drop the job and copy again", t.name)
+			return fmt.Errorf("%s: the changes after this job's position were already cleaned up by change data capture's retention; sync drop the job and copy again", t.id())
 		}
 	}
 	return nil
@@ -446,7 +454,7 @@ func (f *msFeed) changes(ctx context.Context, t *table, from, to []byte, b *batc
 	rows, err := f.src.conn.QueryContext(ctx, `SELECT `+strings.Join(cols, ", ")+` FROM cdc.`+quoteIdent("sqlserver", "fn_cdc_get_all_changes_"+inst)+
 		`(@p1, @p2, N'all update old') ORDER BY __$start_lsn, __$seqval, __$operation`, lo, to)
 	if err != nil {
-		return fmt.Errorf("%s: read changes: %w", t.name, err)
+		return fmt.Errorf("%s: read changes: %w", t.id(), err)
 	}
 	defer rows.Close()
 	for rows.Next() {
