@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"slices"
@@ -84,7 +85,10 @@ func Verify(ctx context.Context, opts Options) ([]TableCheck, error) {
 
 // verifiedTables are the source's tables the job copies, with its rules.
 func verifiedTables(ctx context.Context, src *endpoint, cross bool, opts Options) ([]*table, error) {
-	all, err := inspect(ctx, src.conn, src.family, cross, nil)
+	if len(opts.Schemas) > 0 && src.family == "sqlite" {
+		return nil, errors.New("--schemas needs a PostgreSQL, MySQL or SQL Server source: SQLite has none")
+	}
+	all, err := inspect(ctx, src.conn, src.family, cross, opts.Schemas)
 	if err != nil {
 		return nil, fmt.Errorf("source: %w", err)
 	}

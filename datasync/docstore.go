@@ -60,21 +60,18 @@ func checkpointID(job, tbl string) string {
 func docTypes(tables []*table, types map[string]string, allowed func(string) error) (map[*column]string, []string) {
 	out := map[*column]string{}
 	var problems []string
-	for spec, typ := range types {
-		tn, cn, _ := strings.Cut(spec, ".")
-		var col *column
-		for _, t := range tables {
-			if t.name == tn {
-				col = t.col(cn)
-			}
-		}
+	for _, spec := range ruleKeys(tables, types) {
+		typ := types[spec]
+		cols := typedColumns(tables, spec)
 		switch {
-		case col == nil:
+		case cols == nil:
 			problems = append(problems, fmt.Sprintf("--type %s: no such table.column among the tables being copied", spec))
 		case allowed(typ) != nil:
 			problems = append(problems, fmt.Sprintf("%s: %v", spec, allowed(typ)))
 		default:
-			out[col] = typ
+			for _, col := range cols {
+				out[col] = typ
+			}
 		}
 	}
 	slices.Sort(problems)

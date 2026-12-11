@@ -431,34 +431,44 @@ func encodable(c *column, s string) error {
 	return nil
 }
 
+// typedColumns are the columns a key of Options.Types names, nil when a
+// table it names lacks the column.
+func typedColumns(tables []*table, spec string) []*column {
+	named, cn, _ := ruleTables(tables, spec)
+	var cols []*column
+	for _, t := range named {
+		c := t.col(cn)
+		if c == nil {
+			return nil
+		}
+		cols = append(cols, c)
+	}
+	return cols
+}
+
 // applyTypes gives the columns named in types ("table.column": target
 // type) the target type they are to be created with and converted to.
 func applyTypes(family string, tables []*table, types map[string]string) []string {
 	var problems []string
-	for spec, typ := range types {
-		tn, cn, ok := strings.Cut(spec, ".")
-		var col *column
-		if ok {
-			for _, t := range tables {
-				if t.name == tn {
-					col = t.col(cn)
-				}
-			}
-		}
-		if col == nil {
+	for _, spec := range ruleKeys(tables, types) {
+		typ := types[spec]
+		cols := typedColumns(tables, spec)
+		if cols == nil {
 			problems = append(problems, fmt.Sprintf("--type %s: no such table.column among the tables being copied", spec))
 			continue
 		}
-		dst, err := targetColumn(family, typ)
-		if err != nil {
-			problems = append(problems, fmt.Sprintf("%s: %v", spec, err))
-			continue
+		for _, col := range cols {
+			dst, err := targetColumn(family, typ)
+			if err != nil {
+				problems = append(problems, fmt.Sprintf("%s: %v", spec, err))
+				break
+			}
+			if !possible(col.kind, dst.kind) {
+				problems = append(problems, fmt.Sprintf("%s: a %s (%s) value can never become %s", spec, col.kind, col.native, typ))
+				break
+			}
+			col.dst = dst
 		}
-		if !possible(col.kind, dst.kind) {
-			problems = append(problems, fmt.Sprintf("%s: a %s (%s) value can never become %s", spec, col.kind, col.native, typ))
-			continue
-		}
-		col.dst = dst
 	}
 	slices.Sort(problems)
 	return problems

@@ -113,8 +113,10 @@ func camelCase(s string) string {
 }
 
 // rename sets the target names: those in Options.Rename, keyed by source
-// "table" or "table.column", else in Options.Names' style, and
-// Options.Prefix before each table's. A column Options.Add computes already
+// "table" or "table.column" (see ruleTables), else in Options.Names' style,
+// and Options.Prefix before each table's. It also picks each table's
+// target schema: the source's on a target with schemas, else a schema_
+// prefix. A column Options.Add computes already
 // has its target name.
 func rename(opts Options, family string, tables []*table) {
 	style, explicit := opts.Names, opts.Rename
@@ -131,9 +133,23 @@ func rename(opts Options, family string, tables []*table) {
 	}
 	for _, t := range tables {
 		t.to = f(t.name)
-		if n, ok := explicit[t.name]; ok {
-			t.to = n
+		for _, c := range t.cols {
+			if !c.added {
+				c.to = f(c.name)
+			}
 		}
+	}
+	for _, k := range ruleKeys(tables, explicit) {
+		named, cn, _ := ruleTables(tables, k)
+		for _, t := range named {
+			if cn == "" {
+				t.to = explicit[k]
+			} else if c := t.col(cn); c != nil && !c.added {
+				c.to = explicit[k]
+			}
+		}
+	}
+	for _, t := range tables {
 		switch family {
 		case "postgres", "mysql", "sqlserver":
 			t.dstSchema = t.schema
@@ -143,15 +159,6 @@ func rename(opts Options, family string, tables []*table) {
 			}
 		}
 		t.to = opts.Prefix + t.to
-		for _, c := range t.cols {
-			if c.added {
-				continue
-			}
-			c.to = f(c.name)
-			if n, ok := explicit[t.name+"."+c.name]; ok {
-				c.to = n
-			}
-		}
 	}
 }
 

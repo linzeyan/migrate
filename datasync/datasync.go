@@ -57,12 +57,40 @@ type Options struct {
 	// (see IsDocumentURL). Changes only flow from the source to it.
 	TargetURL string
 	// Tables to copy, by name or by a pattern such as "order_*" (see
-	// path.Match); every table of the source's current schema when empty,
-	// except migrate's own history and lock tables and StateTable. The
-	// current schema is the one the source's URL picks: search_path on
-	// PostgreSQL, the database on MySQL, the user's default schema on SQL
-	// Server.
+	// path.Match); every table of the source's current schema, or of
+	// Schemas, when empty, except migrate's own history and lock tables and
+	// StateTable. The current schema is the one the source's URL picks:
+	// search_path on PostgreSQL, the database on MySQL, the user's default
+	// schema on SQL Server.
 	Tables []string
+	// Schemas copies the tables of these schemas of the source in one job,
+	// instead of those of its current schema: PostgreSQL and SQL Server
+	// schemas, MySQL and MariaDB databases; a SQLite source has none. Each
+	// table goes to the schema or database of the same name on a
+	// PostgreSQL, MySQL, MariaDB or SQL Server target, which must exist,
+	// and on SQLite, Elasticsearch, OpenSearch and MongoDB to a table,
+	// index or collection named schema_table.
+	//
+	// Tables and Exclude then match "schema.table" as well as the table's
+	// name. The other rules are keyed by "schema.table" (or
+	// "schema.table.column") for one schema's table, or by "table" (or
+	// "table.column") for the table of that name in every schema; a key
+	// with a schema wins over one without for its table. A key's first
+	// part is read as a schema when it is one of Schemas and its second
+	// part is a table of it. Progress, Verify and Status name each table
+	// "schema.table".
+	//
+	// Sync follows every schema with one change stream: one PostgreSQL
+	// replication slot, one binary log reader, a SQL Server capture
+	// instance per table.
+	//
+	//	datasync.Sync(ctx, datasync.Options{
+	//		Source: src, SourceDialect: migrate.Postgres, SourceURL: srcURL,
+	//		Target: dst, TargetDialect: migrate.Postgres,
+	//		Schemas: []string{"sales", "hr"},
+	//		Where:   map[string]string{"sales.orders": "status <> 'draft'"},
+	//	})
+	Schemas []string
 	// Exclude leaves out the tables these names or patterns match.
 	Exclude []string
 	// Job names the checkpoint, so one target can receive several copies;
@@ -304,15 +332,8 @@ func runOnce(ctx context.Context, opts Options, following bool) error {
 	defer func() { _ = dst.close() }()
 
 	cross := src.family != dst.family()
-	all, err := inspect(ctx, src.conn, src.family, cross, nil)
+	tables, err := verifiedTables(ctx, src, cross, opts)
 	if err != nil {
-		return fmt.Errorf("source: %w", err)
-	}
-	tables, err := selectTables(all, opts.Tables, opts.Exclude, src.family)
-	if err != nil {
-		return err
-	}
-	if err := applyRules(ctx, src, tables, opts); err != nil {
 		return err
 	}
 	if opts.Indexes {
@@ -407,6 +428,13 @@ func runOnce(ctx context.Context, opts Options, following bool) error {
 func selectTables(all []*table, names, exclude []string, srcFamily string) ([]*table, error) {
 	skip := []string{migrate.DefaultTable, migrate.DefaultTable + "_lock", StateTable, MarkerTable}
 	own := func(t *table) bool { return slices.Contains(skip, t.name) || strings.HasPrefix(t.name, StateTable+"_") }
+	match := func(n string, t *table) bool {
+		ok, _ := path.Match(n, t.name)
+		if !ok && t.schema != "" {
+			ok, _ = path.Match(n, t.id())
+		}
+		return ok
+	}
 	var out []*table
 	if len(names) == 0 {
 		for _, t := range all {
@@ -423,7 +451,7 @@ func selectTables(all []*table, names, exclude []string, srcFamily string) ([]*t
 		}
 		found := false
 		for _, t := range all {
-			if ok, _ := path.Match(n, t.name); ok && (n == t.name || !own(t)) {
+			if match(n, t) && (n == t.name || n == t.id() || !own(t)) {
 				found = true
 				if !slices.Contains(out, t) {
 					out = append(out, t)
@@ -440,7 +468,7 @@ func selectTables(all []*table, names, exclude []string, srcFamily string) ([]*t
 			continue
 		}
 		before := len(out)
-		out = slices.DeleteFunc(out, func(t *table) bool { ok, _ := path.Match(n, t.name); return ok })
+		out = slices.DeleteFunc(out, func(t *table) bool { return match(n, t) })
 		if len(out) == before {
 			problems = append(problems, fmt.Sprintf("--exclude %q matches none of the tables being copied", n))
 		}
@@ -469,103 +497,147 @@ func selectTables(all []*table, names, exclude []string, srcFamily string) ([]*t
 	return out, nil
 }
 
+// ruleTables resolves the key of a rule: the tables it names and the
+// column after them, if any. The key starts with a schema when its first
+// part is the schema of one of tables and its second part that table's
+// name; qualified says so. Otherwise its first part is a table name, and
+// the key names the table of that name in every schema.
+func ruleTables(tables []*table, spec string) (named []*table, col string, qualified bool) {
+	if s, rest, ok := strings.Cut(spec, "."); ok {
+		tn, cn, _ := strings.Cut(rest, ".")
+		for _, t := range tables {
+			if t.schema != "" && t.schema == s && t.name == tn {
+				return []*table{t}, cn, true
+			}
+		}
+	}
+	tn, cn, _ := strings.Cut(spec, ".")
+	for _, t := range tables {
+		if t.name == tn {
+			named = append(named, t)
+		}
+	}
+	return named, cn, false
+}
+
+// ruleKeys orders the keys of a rule: those without a schema first, so
+// that a key with one wins for its table.
+func ruleKeys[V any](tables []*table, rules map[string]V) []string {
+	keys := slices.Sorted(maps.Keys(rules))
+	slices.SortStableFunc(keys, func(a, b string) int {
+		_, _, qa := ruleTables(tables, a)
+		_, _, qb := ruleTables(tables, b)
+		switch {
+		case qa == qb:
+			return 0
+		case qb:
+			return -1
+		}
+		return 1
+	})
+	return keys
+}
+
 // applyRules applies Options.Columns, Where and Add to tables, checks that
 // Rename names only them, and runs each changed table's query once on the
 // source, so a mistake stops the copy before anything is written.
 func applyRules(ctx context.Context, src *endpoint, tables []*table, opts Options) error {
-	byName := map[string]*table{}
-	for _, t := range tables {
-		byName[t.name] = t
-	}
 	var problems []string
-	find := func(what, spec string) (*table, string) {
-		tn, cn, _ := strings.Cut(spec, ".")
-		t := byName[tn]
-		if t == nil {
+	find := func(what, spec string) ([]*table, string) {
+		named, cn, _ := ruleTables(tables, spec)
+		if len(named) == 0 {
 			problems = append(problems, fmt.Sprintf("%s %s: no such table among the tables being copied", what, spec))
 		}
-		return t, cn
+		return named, cn
 	}
-	for tn, cols := range opts.Columns {
-		t, _ := find("--columns", tn)
-		if t == nil {
-			continue
-		}
-		var keep []*column
-		for _, c := range t.cols {
-			if slices.Contains(cols, c.name) {
-				keep = append(keep, c)
+	for _, tn := range ruleKeys(tables, opts.Columns) {
+		cols := opts.Columns[tn]
+		named, _ := find("--columns", tn)
+		for _, t := range named {
+			var keep []*column
+			for _, c := range t.cols {
+				if slices.Contains(cols, c.name) {
+					keep = append(keep, c)
+				}
 			}
-		}
-		for _, n := range cols {
-			if t.col(n) == nil {
-				problems = append(problems, fmt.Sprintf("--columns %s: %s has no column %s", tn, tn, n))
+			for _, n := range cols {
+				if t.col(n) == nil {
+					problems = append(problems, fmt.Sprintf("--columns %s: %s has no column %s", tn, t.id(), n))
+				}
 			}
-		}
-		for _, k := range t.key {
-			if !slices.Contains(keep, k) {
-				problems = append(problems, fmt.Sprintf("--columns %s: the primary key column %s must be copied", tn, k.name))
+			for _, k := range t.key {
+				if !slices.Contains(keep, k) {
+					problems = append(problems, fmt.Sprintf("--columns %s: the primary key column %s must be copied", tn, k.name))
+				}
 			}
-		}
-		t.source, t.cols = t.sourceCols(), keep
-	}
-	for tn, cond := range opts.Where {
-		if t, _ := find("--where", tn); t != nil {
-			t.where = cond
+			t.source, t.cols = t.sourceCols(), keep
 		}
 	}
-	specs := slices.Sorted(maps.Keys(opts.Add))
-	for _, spec := range specs {
+	for _, tn := range ruleKeys(tables, opts.Where) {
+		named, _ := find("--where", tn)
+		for _, t := range named {
+			t.where = opts.Where[tn]
+		}
+	}
+	for _, spec := range ruleKeys(tables, opts.Add) {
 		add := opts.Add[spec]
-		t, cn := find("--add", spec)
-		if t == nil {
+		named, cn := find("--add", spec)
+		if len(named) == 0 {
 			continue
 		}
 		if cn == "" || add.Expr == "" || add.Type == "" {
 			problems = append(problems, fmt.Sprintf("--add %s: needs table.column, a type and an expression", spec))
 			continue
 		}
-		if t.col(cn) != nil {
-			problems = append(problems, fmt.Sprintf("--add %s: %s already has a column %s", spec, t.id(), cn))
-			continue
-		}
-		c, err := targetColumn(src.family, add.Type)
-		if err != nil {
-			problems = append(problems, fmt.Sprintf("--add %s: %v", spec, err))
-			continue
-		}
-		c.name, c.to, c.expr, c.added, c.nullable = cn, cn, "("+add.Expr+")", true, true
-		t.source, t.cols = t.sourceCols(), append(slices.Clone(t.cols), c)
-	}
-	for tn, cond := range opts.TargetWhere {
-		if t, _ := find("--target-where", tn); t != nil {
-			t.targetWhere = cond
+		for _, t := range named {
+			if t.col(cn) != nil {
+				problems = append(problems, fmt.Sprintf("--add %s: %s already has a column %s", spec, t.id(), cn))
+				continue
+			}
+			c, err := targetColumn(src.family, add.Type)
+			if err != nil {
+				problems = append(problems, fmt.Sprintf("--add %s: %v", spec, err))
+				continue
+			}
+			c.name, c.to, c.expr, c.added, c.nullable = cn, cn, "("+add.Expr+")", true, true
+			t.source, t.cols = t.sourceCols(), append(slices.Clone(t.cols), c)
 		}
 	}
-	for tn, action := range opts.OnDelete {
-		if t, _ := find("--on-delete", tn); t != nil {
-			t.onDelete = strings.TrimSpace(action)
+	for _, tn := range ruleKeys(tables, opts.TargetWhere) {
+		named, _ := find("--target-where", tn)
+		for _, t := range named {
+			t.targetWhere = opts.TargetWhere[tn]
+		}
+	}
+	for _, tn := range ruleKeys(tables, opts.OnDelete) {
+		named, _ := find("--on-delete", tn)
+		for _, t := range named {
+			t.onDelete = strings.TrimSpace(opts.OnDelete[tn])
 			if t.onDelete == "" || t.onDelete == "delete" {
 				t.onDelete = ""
 			}
 		}
 	}
-	for _, spec := range slices.Sorted(maps.Keys(opts.TargetAdd)) {
+	for _, spec := range ruleKeys(tables, opts.TargetAdd) {
 		add := opts.TargetAdd[spec]
-		t, cn := find("--target-add", spec)
-		if t == nil {
+		named, cn := find("--target-add", spec)
+		if len(named) == 0 {
 			continue
 		}
 		if cn == "" || add.Expr == "" {
 			problems = append(problems, fmt.Sprintf("--target-add %s: needs table.column and an expression", spec))
 			continue
 		}
-		t.targetAdd = append(t.targetAdd, targetExpr{name: cn, typ: add.Type, expr: add.Expr})
+		for _, t := range named {
+			t.targetAdd = append(t.targetAdd, targetExpr{name: cn, typ: add.Type, expr: add.Expr})
+		}
 	}
 	for spec := range opts.Rename {
-		t, cn := find("--rename", spec)
-		if t != nil && cn != "" && slices.IndexFunc(t.cols, func(c *column) bool { return c.name == cn && !c.added }) < 0 {
-			problems = append(problems, fmt.Sprintf("--rename %s: %s has no column %s among the ones copied", spec, t.id(), cn))
+		named, cn := find("--rename", spec)
+		for _, t := range named {
+			if cn != "" && slices.IndexFunc(t.cols, func(c *column) bool { return c.name == cn && !c.added }) < 0 {
+				problems = append(problems, fmt.Sprintf("--rename %s: %s has no column %s among the ones copied", spec, t.id(), cn))
+			}
 		}
 	}
 	if len(problems) == 0 {

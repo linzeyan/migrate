@@ -71,6 +71,9 @@ type changeBatch struct {
 // reset makes a table's checkpoint say nothing is copied yet.
 func newFeed(ctx context.Context, src *endpoint, opts Options, tables []*table, pos string, cross bool, states map[string]state, reset func(*table) error) (feed, error) {
 	copied := func(t *table) bool { _, ok := states[t.id()]; return ok }
+	if len(opts.Schemas) > 0 {
+		return nil, errors.New("following the changes of several schemas is not supported yet; use Copy")
+	}
 	switch src.family {
 	case "mysql":
 		return newBinlogFeed(ctx, src, opts, tables, cross)
