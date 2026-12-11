@@ -7,7 +7,7 @@
 // a scratch schema inside a dev database, which must be the same engine and
 // version as production and may be a throwaway container; diff creates and
 // drops its own scratch schemas there and leaves the rest alone. SQLite needs
-// no dev database: temporary files are used.
+// no dev database: in-memory databases are used.
 //
 // PostgreSQL, CockroachDB, MySQL, MariaDB, TiDB, SQL Server and SQLite are
 // supported. On SQL Server the dev database login must be allowed to create
@@ -28,8 +28,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 
@@ -93,7 +91,6 @@ func Generate(ctx context.Context, opts Options, target Target) (*Plan, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer e.close()
 
 	current, err := e.scratch(ctx, func(ctx context.Context, conn *sql.Conn) error {
 		for _, m := range opts.Migrations {
@@ -258,7 +255,6 @@ type engine struct {
 	family  string
 	dev     *sql.DB
 	table   string
-	tmpDir  string
 }
 
 func newEngine(opts Options) (*engine, error) {
@@ -279,21 +275,10 @@ func newEngine(opts Options) (*engine, error) {
 			return nil, errors.New("a dev database is required")
 		}
 	case "sqlite":
-		dir, err := os.MkdirTemp("", "migrate-diff-")
-		if err != nil {
-			return nil, err
-		}
-		e.tmpDir = dir
 	default:
 		return nil, ErrUnsupported
 	}
 	return e, nil
-}
-
-func (e *engine) close() {
-	if e.tmpDir != "" {
-		_ = os.RemoveAll(e.tmpDir)
-	}
 }
 
 func (e *engine) inspectSchema(ctx context.Context, conn *sql.Conn, name string) (*snapshot, error) {
@@ -368,9 +353,7 @@ func (e *engine) scratch(ctx context.Context, fill func(context.Context, *sql.Co
 }
 
 func (e *engine) scratchSQLite(ctx context.Context, fill func(context.Context, *sql.Conn) error) (*snapshot, error) {
-	b := make([]byte, 6)
-	_, _ = rand.Read(b)
-	db, err := sql.Open("sqlite", filepath.Join(e.tmpDir, hex.EncodeToString(b)+".db"))
+	db, err := sql.Open("sqlite", ":memory:")
 	if err != nil {
 		return nil, err
 	}
