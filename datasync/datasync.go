@@ -304,7 +304,7 @@ func runOnce(ctx context.Context, opts Options, following bool) error {
 	defer func() { _ = dst.close() }()
 
 	cross := src.family != dst.family()
-	all, err := inspect(ctx, src.conn, src.family, cross)
+	all, err := inspect(ctx, src.conn, src.family, cross, nil)
 	if err != nil {
 		return fmt.Errorf("source: %w", err)
 	}
@@ -332,7 +332,7 @@ func runOnce(ctx context.Context, opts Options, following bool) error {
 	}
 	if opts.check {
 		for _, t := range tables {
-			_, t.grow = states[t.name]
+			_, t.grow = states[t.id()]
 		}
 		if err := dst.createTables(ctx, tables); err != nil || !following {
 			return err
@@ -345,7 +345,7 @@ func runOnce(ctx context.Context, opts Options, following bool) error {
 		if !started && len(states) > 0 {
 			return notFollowed(opts.Job)
 		}
-		reset := func(t *table) error { return dst.reset(ctx, t.name) }
+		reset := func(t *table) error { return dst.reset(ctx, t.id()) }
 		if f, err = newFeed(ctx, src, opts, tables, changes.pos, cross, states, reset); err != nil {
 			return fmt.Errorf("source: %w", err)
 		}
@@ -360,7 +360,7 @@ func runOnce(ctx context.Context, opts Options, following bool) error {
 		}
 	}
 	for _, t := range tables {
-		_, t.grow = states[t.name]
+		_, t.grow = states[t.id()]
 	}
 	if err := dst.createTables(ctx, tables); err != nil {
 		return err
@@ -370,7 +370,7 @@ func runOnce(ctx context.Context, opts Options, following bool) error {
 		for i, t := range tables {
 			if opts.Progress != nil {
 				for _, n := range t.notes[noted[i]:] {
-					opts.Progress(Progress{Table: t.name, Note: n})
+					opts.Progress(Progress{Table: t.id(), Note: n})
 				}
 			}
 			noted[i] = len(t.notes)
@@ -378,20 +378,20 @@ func runOnce(ctx context.Context, opts Options, following bool) error {
 	}
 	for _, t := range tables {
 		if t.recopy {
-			states[t.name] = state{}
+			states[t.id()] = state{}
 		}
 	}
 	note()
 	for _, t := range tables {
-		st := states[t.name]
+		st := states[t.id()]
 		if st.done {
 			if opts.Progress != nil {
-				opts.Progress(Progress{Table: t.name, Rows: st.rows, Done: true, Skipped: true})
+				opts.Progress(Progress{Table: t.id(), Rows: st.rows, Done: true, Skipped: true})
 			}
 			continue
 		}
 		if err := copyTable(ctx, src, dst, t, opts, st); err != nil {
-			return fmt.Errorf("copy %s: %w", t.name, err)
+			return fmt.Errorf("copy %s: %w", t.id(), err)
 		}
 	}
 	if err := dst.addIndexes(ctx, tables); err != nil {
@@ -450,16 +450,16 @@ func selectTables(all []*table, names, exclude []string, srcFamily string) ([]*t
 	}
 	for _, t := range out {
 		if len(t.key) == 0 {
-			problems = append(problems, t.name+": no primary key")
+			problems = append(problems, t.id()+": no primary key")
 		}
 		for _, c := range t.cols {
 			if c.err != nil {
-				problems = append(problems, fmt.Sprintf("%s.%s: %v", t.name, c.name, c.err))
+				problems = append(problems, fmt.Sprintf("%s.%s: %v", t.id(), c.name, c.err))
 			}
 		}
 		for _, k := range t.key {
 			if srcFamily == "sqlite" && (k.kind == kindDate || k.kind == kindTime || k.kind == kindTimestamp || k.kind == kindTimestampTZ) {
-				problems = append(problems, fmt.Sprintf("%s.%s: a %s primary key in SQLite is not supported", t.name, k.name, k.kind))
+				problems = append(problems, fmt.Sprintf("%s.%s: a %s primary key in SQLite is not supported", t.id(), k.name, k.kind))
 			}
 		}
 	}
@@ -526,7 +526,7 @@ func applyRules(ctx context.Context, src *endpoint, tables []*table, opts Option
 			continue
 		}
 		if t.col(cn) != nil {
-			problems = append(problems, fmt.Sprintf("--add %s: %s already has a column %s", spec, t.name, cn))
+			problems = append(problems, fmt.Sprintf("--add %s: %s already has a column %s", spec, t.id(), cn))
 			continue
 		}
 		c, err := targetColumn(src.family, add.Type)
@@ -565,7 +565,7 @@ func applyRules(ctx context.Context, src *endpoint, tables []*table, opts Option
 	for spec := range opts.Rename {
 		t, cn := find("--rename", spec)
 		if t != nil && cn != "" && slices.IndexFunc(t.cols, func(c *column) bool { return c.name == cn && !c.added }) < 0 {
-			problems = append(problems, fmt.Sprintf("--rename %s: %s has no column %s among the ones copied", spec, t.name, cn))
+			problems = append(problems, fmt.Sprintf("--rename %s: %s has no column %s among the ones copied", spec, t.id(), cn))
 		}
 	}
 	if len(problems) == 0 {
@@ -573,7 +573,7 @@ func applyRules(ctx context.Context, src *endpoint, tables []*table, opts Option
 			if t.source == nil && t.where == "" {
 				continue
 			}
-			q := "SELECT " + selectList(src.family, t) + " FROM " + quoteIdent(src.family, t.name) + " WHERE 1 = 0"
+			q := "SELECT " + selectList(src.family, t) + " FROM " + srcRef(src.family, t) + " WHERE 1 = 0"
 			if t.where != "" {
 				q += " AND (" + t.where + ")"
 			}
@@ -582,7 +582,7 @@ func applyRules(ctx context.Context, src *endpoint, tables []*table, opts Option
 				err = closeRows(rows)
 			}
 			if err != nil {
-				problems = append(problems, fmt.Sprintf("%s: the source cannot run its --where or --add: %v", t.name, err))
+				problems = append(problems, fmt.Sprintf("%s: the source cannot run its --where or --add: %v", t.id(), err))
 			}
 		}
 	}
@@ -655,7 +655,7 @@ func ensureTable(ctx context.Context, dst *endpoint, srcFamily string, t *table,
 // missingColumns finds t among the target's tables: its name there, and the
 // columns of t, with those of TargetAdd, it lacks.
 func missingColumns(t *table, existing []*table, fold folding) (name string, missing []string, ok bool) {
-	i := slices.IndexFunc(existing, func(e *table) bool { return fold.tables(e.name) == fold.tables(t.out()) })
+	i := slices.IndexFunc(existing, func(e *table) bool { return fold.target(e, t) })
 	if i < 0 {
 		return "", nil, false
 	}
@@ -724,7 +724,7 @@ func createIndexes(ctx context.Context, dst *endpoint, srcFamily string, t *tabl
 		if ix.unique {
 			q = "CREATE UNIQUE INDEX "
 		}
-		q += quoteIdent(dst.family, ix.name) + " ON " + quoteIdent(dst.family, t.out()) + " (" + strings.Join(cols, ", ") + ")"
+		q += quoteIdent(dst.family, ix.name) + " ON " + dstRef(dst.family, t) + " (" + strings.Join(cols, ", ") + ")"
 		if ix.unique && dst.family == "sqlserver" && srcFamily != "sqlserver" {
 			// SQL Server lets a unique index hold one NULL; elsewhere it
 			// holds any number.
@@ -768,7 +768,7 @@ func addColumns(ctx context.Context, dst *endpoint, srcFamily string, t *table, 
 		if err != nil {
 			return err
 		}
-		q := "ALTER TABLE " + quoteIdent(dst.family, name) + " " + add + quoteIdent(dst.family, n) + " " + typ
+		q := "ALTER TABLE " + tableRef(dst.family, t.dstSchema, name) + " " + add + quoteIdent(dst.family, n) + " " + typ
 		if _, err := dst.conn.ExecContext(ctx, q); err != nil {
 			return fmt.Errorf("add %s to %s on the target: %w", n, name, err)
 		}
@@ -832,7 +832,7 @@ func columnTypes(dst, src string, t *table) ([]string, error) {
 // written to as the target reports it, or nil where that is unknown.
 func targetSpecs(t *table, target []*table, fold folding) []*column {
 	specs := make([]*column, len(t.cols))
-	i := slices.IndexFunc(target, func(e *table) bool { return fold.tables(e.name) == fold.tables(t.out()) })
+	i := slices.IndexFunc(target, func(e *table) bool { return fold.target(e, t) })
 	if i < 0 {
 		return specs
 	}
@@ -914,7 +914,7 @@ func copyTable(ctx context.Context, src *endpoint, dst store, t *table, opts Opt
 		}
 		st = next
 		if opts.Progress != nil {
-			opts.Progress(Progress{Table: t.name, Rows: st.rows, Done: st.done})
+			opts.Progress(Progress{Table: t.id(), Rows: st.rows, Done: st.done})
 		}
 		if st.done {
 			return nil
@@ -1045,7 +1045,7 @@ func (w *writer) upsert(ctx context.Context, tx *sql.Tx, page []any, fresh bool)
 			for i, x := range w.t.targetAdd {
 				sets[i] = quoteIdent(w.dst.family, x.name) + " = (" + x.expr + ")"
 			}
-			if err := w.byColumns(ctx, tx, idx, written, "UPDATE "+quoteIdent(w.dst.family, w.t.out())+" SET "+strings.Join(sets, ", "), ""); err != nil {
+			if err := w.byColumns(ctx, tx, idx, written, "UPDATE "+dstRef(w.dst.family, w.t)+" SET "+strings.Join(sets, ", "), ""); err != nil {
 				return fmt.Errorf("--target-add: %w", err)
 			}
 		}
@@ -1059,11 +1059,11 @@ func (w *writer) upsert(ctx context.Context, tx *sql.Tx, page []any, fresh bool)
 func (w *writer) delete(ctx context.Context, tx *sql.Tx, keys [][]any) error {
 	switch w.t.onDelete {
 	case "":
-		return w.byKeys(ctx, tx, keys, "DELETE FROM "+quoteIdent(w.dst.family, w.t.out()))
+		return w.byKeys(ctx, tx, keys, "DELETE FROM "+dstRef(w.dst.family, w.t))
 	case "keep":
 		return nil
 	}
-	return w.byKeys(ctx, tx, keys, "UPDATE "+quoteIdent(w.dst.family, w.t.out())+" SET "+w.t.onDelete)
+	return w.byKeys(ctx, tx, keys, "UPDATE "+dstRef(w.dst.family, w.t)+" SET "+w.t.onDelete)
 }
 
 // clearUnique deletes the target's rows that hold a value of a unique
@@ -1086,7 +1086,7 @@ func (w *writer) clearUnique(ctx context.Context, tx *sql.Tx, rows []any) error 
 				vals = append(vals, v)
 			}
 		}
-		if err := w.byColumns(ctx, tx, idx, vals, "DELETE FROM "+quoteIdent(w.dst.family, w.t.out()), w.t.targetWhere); err != nil {
+		if err := w.byColumns(ctx, tx, idx, vals, "DELETE FROM "+dstRef(w.dst.family, w.t), w.t.targetWhere); err != nil {
 			return fmt.Errorf("index %s: %w", ix.name, err)
 		}
 	}
@@ -1095,13 +1095,13 @@ func (w *writer) clearUnique(ctx context.Context, tx *sql.Tx, rows []any) error 
 
 // empty does to every row what delete does to some, for a TRUNCATE.
 func (w *writer) empty(ctx context.Context, tx *sql.Tx) error {
-	q := "DELETE FROM " + quoteIdent(w.dst.family, w.t.out())
+	q := "DELETE FROM " + dstRef(w.dst.family, w.t)
 	switch w.t.onDelete {
 	case "keep":
 		return nil
 	case "":
 	default:
-		q = "UPDATE " + quoteIdent(w.dst.family, w.t.out()) + " SET " + w.t.onDelete
+		q = "UPDATE " + dstRef(w.dst.family, w.t) + " SET " + w.t.onDelete
 	}
 	if w.t.targetWhere != "" {
 		q += " WHERE (" + w.t.targetWhere + ")"
@@ -1143,7 +1143,7 @@ func (w *writer) frozen(ctx context.Context, tx *sql.Tx, keys [][]any) (map[stri
 	}
 	out := map[string]bool{}
 	err := w.matchKeys(idx, keys, func(match string, args []any) error {
-		q := "SELECT " + selectList(w.dst.family, probe) + " FROM " + quoteIdent(w.dst.family, w.t.out()) +
+		q := "SELECT " + selectList(w.dst.family, probe) + " FROM " + dstRef(w.dst.family, w.t) +
 			" WHERE (" + match + ") AND CASE WHEN (" + w.t.targetWhere + ") THEN 0 ELSE 1 END = 1"
 		rows, err := tx.QueryContext(ctx, q, args...)
 		if err != nil {

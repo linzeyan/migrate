@@ -2,6 +2,7 @@ package datasync
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -59,6 +60,9 @@ type table struct {
 	to   string
 	cols []*column
 	key  []*column
+	// schema is the table's schema, "" for the connection's current one;
+	// dstSchema is the target's schema for it.
+	schema, dstSchema string
 	// source is every column the source table has, when cols holds only
 	// some of them or columns Options.Add computes.
 	source []*column
@@ -95,6 +99,27 @@ func (t *table) hasUnique() bool {
 // targetExpr is a column the target computes when a row is written.
 type targetExpr struct {
 	name, typ, expr string
+}
+
+// id names t in checkpoints, progress and messages: schema.table, or the
+// table alone in the current schema.
+func (t *table) id() string {
+	if t.schema != "" {
+		return t.schema + "." + t.name
+	}
+	return t.name
+}
+
+// schemas lists the schemas of tables that of gives, nil when every one is
+// the current schema.
+func schemas(tables []*table, of func(*table) string) []string {
+	var out []string
+	for _, t := range tables {
+		if s := of(t); s != "" && !slices.Contains(out, s) {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // sourceCols is every column of the source table, in its order.

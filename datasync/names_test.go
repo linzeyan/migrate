@@ -85,7 +85,7 @@ func targetTables(t *testing.T, tg testdb.Target) map[string][]string {
 		t.Fatal(err)
 	}
 	defer e.conn.Close()
-	tables, err := inspect(ctx, e.conn, e.family, true)
+	tables, err := inspect(ctx, e.conn, e.family, true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -30,7 +30,7 @@ func readTable(t *testing.T, tg testdb.Target, name string) (*table, []map[strin
 		t.Fatal(err)
 	}
 	defer e.conn.Close()
-	tables, err := inspect(ctx, e.conn, e.family, true)
+	tables, err := inspect(ctx, e.conn, e.family, true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

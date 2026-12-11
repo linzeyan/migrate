@@ -88,20 +88,20 @@ func docNameProblems(tables []*table, foldTable func(string) string, table, fiel
 	seen := map[string]string{}
 	for _, t := range tables {
 		if why := table(t.out()); why != "" {
-			problems = append(problems, fmt.Sprintf("%s: %s", t.name, why))
+			problems = append(problems, fmt.Sprintf("%s: %s", t.id(), why))
 		}
 		k := foldTable(t.out())
 		if prev, ok := seen[k]; ok {
-			problems = append(problems, fmt.Sprintf("tables %s and %s would both be %q on the target", prev, t.name, k))
+			problems = append(problems, fmt.Sprintf("tables %s and %s would both be %q on the target", prev, t.id(), k))
 		}
-		seen[k] = t.name
+		seen[k] = t.id()
 		cols := map[string]string{}
 		for _, c := range t.cols {
 			if why := field(c.out()); why != "" {
-				problems = append(problems, fmt.Sprintf("%s.%s: %s", t.name, c.name, why))
+				problems = append(problems, fmt.Sprintf("%s.%s: %s", t.id(), c.name, why))
 			}
 			if prev, ok := cols[c.out()]; ok {
-				problems = append(problems, fmt.Sprintf("%s: columns %s and %s would both be field %q", t.name, prev, c.name, c.out()))
+				problems = append(problems, fmt.Sprintf("%s: columns %s and %s would both be field %q", t.id(), prev, c.name, c.out()))
 			}
 			cols[c.out()] = c.name
 		}
@@ -159,10 +159,10 @@ func docRuleProblems(tables []*table) []string {
 	var problems []string
 	for _, t := range tables {
 		if t.targetWhere != "" || len(t.targetAdd) > 0 {
-			problems = append(problems, t.name+": --target-where and --target-add need a SQL target")
+			problems = append(problems, t.id()+": --target-where and --target-add need a SQL target")
 		}
 		if t.onDelete != "" && t.onDelete != "keep" {
-			problems = append(problems, t.name+": --on-delete can only be keep on a document store")
+			problems = append(problems, t.id()+": --on-delete can only be keep on a document store")
 		}
 	}
 	return problems

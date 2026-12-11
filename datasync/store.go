@@ -120,7 +120,8 @@ func (s *sqlStore) reset(ctx context.Context, tbl string) error {
 }
 
 func (s *sqlStore) createTables(ctx context.Context, tables []*table) error {
-	existing, err := inspect(ctx, s.dst.conn, s.dst.family, true)
+	in := schemas(tables, func(t *table) string { return t.dstSchema })
+	existing, err := inspect(ctx, s.dst.conn, s.dst.family, true, in)
 	if err != nil {
 		return fmt.Errorf("target: %w", err)
 	}
@@ -128,17 +129,17 @@ func (s *sqlStore) createTables(ctx context.Context, tables []*table) error {
 		return s.checkTables(tables, existing)
 	}
 	for _, t := range tables {
-		if err := ensureTable(ctx, s.dst, s.src, t, existing, s.fold, func() error { return s.reset(ctx, t.name) }); err != nil {
+		if err := ensureTable(ctx, s.dst, s.src, t, existing, s.fold, func() error { return s.reset(ctx, t.id()) }); err != nil {
 			return err
 		}
 	}
-	created, err := inspect(ctx, s.dst.conn, s.dst.family, true)
+	created, err := inspect(ctx, s.dst.conn, s.dst.family, true, in)
 	if err != nil {
 		return fmt.Errorf("target: %w", err)
 	}
 	for _, t := range tables {
 		if name, _, ok := missingColumns(t, created, s.fold); ok && len(t.indexes) > 0 {
-			s.indexed = append(s.indexed, &table{name: name})
+			s.indexed = append(s.indexed, &table{schema: t.dstSchema, name: name})
 		}
 		if s.writers[t], err = newWriter(s.dst, s.src, t, targetSpecs(t, created, s.fold), s.batch); err != nil {
 			return err
@@ -156,7 +157,7 @@ func (s *sqlStore) addIndexes(ctx context.Context, tables []*table) error {
 	}
 	for _, h := range s.indexed {
 		for _, t := range tables {
-			if s.fold.tables(t.out()) == s.fold.tables(h.name) {
+			if s.fold.target(h, t) {
 				createIndexes(ctx, s.dst, s.src, t, h.indexes, s.fold)
 			}
 		}
@@ -172,7 +173,7 @@ func (s *sqlStore) checkTables(tables, existing []*table) error {
 		name, missing, ok := missingColumns(t, existing, s.fold)
 		if !ok {
 			if _, err := createTable(s.dst.family, s.src, t); err != nil {
-				problems = append(problems, fmt.Sprintf("%s: %v", t.name, err))
+				problems = append(problems, fmt.Sprintf("%s: %v", t.id(), err))
 			}
 			continue
 		}
@@ -201,7 +202,7 @@ func (s *sqlStore) writePage(ctx context.Context, t *table, page []any, st state
 		if err := s.writers[t].upsert(ctx, tx, page, t.created); err != nil {
 			return err
 		}
-		return saveState(ctx, tx, s.dst, s.job, t.name, st.done, key, st.rows)
+		return saveState(ctx, tx, s.dst, s.job, t.id(), st.done, key, st.rows)
 	})
 }
 
@@ -211,19 +212,19 @@ func (s *sqlStore) writeChanges(ctx context.Context, work []tableChanges, pos st
 			w := s.writers[wk.t]
 			if wk.empty {
 				if err := w.empty(ctx, tx); err != nil {
-					return fmt.Errorf("%s: %w", wk.t.name, err)
+					return fmt.Errorf("%s: %w", wk.t.id(), err)
 				}
 			}
 			if wk.t.hasUnique() {
 				if err := w.clearUnique(ctx, tx, wk.rows); err != nil {
-					return fmt.Errorf("%s: %w", wk.t.name, err)
+					return fmt.Errorf("%s: %w", wk.t.id(), err)
 				}
 			}
 			if err := w.delete(ctx, tx, wk.gone); err != nil {
-				return fmt.Errorf("%s: %w", wk.t.name, err)
+				return fmt.Errorf("%s: %w", wk.t.id(), err)
 			}
 			if err := w.upsert(ctx, tx, wk.rows, false); err != nil {
-				return fmt.Errorf("%s: %w", wk.t.name, err)
+				return fmt.Errorf("%s: %w", wk.t.id(), err)
 			}
 		}
 		return saveState(ctx, tx, s.dst, s.job, changesRow, false, pos, total)

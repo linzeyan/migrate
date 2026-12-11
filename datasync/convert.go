@@ -473,7 +473,7 @@ func checkConversions(ctx context.Context, src *endpoint, family string, tables 
 			if c.dst == nil || safe(family, c, c.dst) {
 				continue
 			}
-			probe := &table{name: t.name, cols: append(slices.Clone(t.key), c), key: t.key, where: t.where}
+			probe := &table{schema: t.schema, name: t.name, cols: append(slices.Clone(t.key), c), key: t.key, where: t.where}
 			stmt, err := src.conn.PrepareContext(ctx, pageQuery(src.family, probe, true, math.MaxInt32))
 			if err != nil {
 				return nil, err
@@ -509,7 +509,7 @@ func checkConversions(ctx context.Context, src *endpoint, family string, tables 
 						}
 						key[i] = fmt.Sprintf("%s=%v", k.name, kv)
 					}
-					problems = append(problems, fmt.Sprintf("%s.%s to %s, row %s: %v", t.name, c.name, c.dst.native, strings.Join(key, ","), err))
+					problems = append(problems, fmt.Sprintf("%s.%s to %s, row %s: %v", t.id(), c.name, c.dst.native, strings.Join(key, ","), err))
 				}
 			}
 			err = closeRows(rows)

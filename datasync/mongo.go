@@ -132,7 +132,7 @@ func (s *mongoStore) clearUnique(ctx context.Context, t *table, rows []any) erro
 			continue
 		}
 		if _, err := s.db.Collection(t.out()).DeleteMany(ctx, bson.D{{Key: "$or", Value: or}}); err != nil {
-			return fmt.Errorf("%s: index %s: %w", t.name, ix.name, err)
+			return fmt.Errorf("%s: index %s: %w", t.id(), ix.name, err)
 		}
 	}
 	return nil
@@ -173,19 +173,19 @@ func (s *mongoStore) createTables(ctx context.Context, tables []*table) error {
 		for _, c := range t.cols {
 			names = append(names, c.out())
 		}
-		s.fields[t.name] = names
+		s.fields[t.id()] = names
 		if !t.grow {
 			continue
 		}
 		var cp struct {
 			Fields []string `bson:"fields"`
 		}
-		err := s.db.Collection(StateTable).FindOne(ctx, bson.D{{Key: "_id", Value: checkpointID(s.job, t.name)}}).Decode(&cp)
+		err := s.db.Collection(StateTable).FindOne(ctx, bson.D{{Key: "_id", Value: checkpointID(s.job, t.id())}}).Decode(&cp)
 		if err != nil && !errors.Is(err, mongo.ErrNoDocuments) {
 			return err
 		}
 		if cp.Fields != nil && slices.ContainsFunc(names, func(n string) bool { return !slices.Contains(cp.Fields, n) }) {
-			if err := s.reset(ctx, t.name); err != nil {
+			if err := s.reset(ctx, t.id()); err != nil {
 				return err
 			}
 			t.recopy = true
@@ -228,7 +228,7 @@ func (s *mongoStore) value(t *table, c *column, v any) (any, error) {
 		tm := v.(time.Time)
 		if tm.Nanosecond()%int(time.Millisecond) != 0 {
 			return nil, fmt.Errorf("%s: %s is finer than the milliseconds a MongoDB date holds; copy it as text with --type %s.%s=string",
-				c.name, textOf(c.kind, tm), t.name, c.name)
+				c.name, textOf(c.kind, tm), t.id(), c.name)
 		}
 		return bson.NewDateTimeFromTime(tm), nil
 	case kindJSON:
@@ -443,7 +443,7 @@ func (s *mongoStore) write(ctx context.Context, t *table, models []mongo.WriteMo
 		return nil
 	}
 	if _, err := s.db.Collection(t.out()).BulkWrite(ctx, models, s.ordered); err != nil {
-		return fmt.Errorf("%s: %w", t.name, err)
+		return fmt.Errorf("%s: %w", t.id(), err)
 	}
 	return nil
 }
@@ -460,7 +460,7 @@ func (s *mongoStore) writePage(ctx context.Context, t *table, page []any, st sta
 	if err != nil {
 		return err
 	}
-	return s.saveState(ctx, t.name, st.done, key, st.rows)
+	return s.saveState(ctx, t.id(), st.done, key, st.rows)
 }
 
 func (s *mongoStore) writeChanges(ctx context.Context, work []tableChanges, pos string, total int64) error {
@@ -470,7 +470,7 @@ func (s *mongoStore) writeChanges(ctx context.Context, work []tableChanges, pos 
 		}
 		if wk.empty {
 			if _, err := s.db.Collection(wk.t.out()).DeleteMany(ctx, bson.D{}); err != nil {
-				return fmt.Errorf("%s: %w", wk.t.name, err)
+				return fmt.Errorf("%s: %w", wk.t.id(), err)
 			}
 		}
 		if err := s.clearUnique(ctx, wk.t, wk.rows); err != nil {
@@ -480,13 +480,13 @@ func (s *mongoStore) writeChanges(ctx context.Context, work []tableChanges, pos 
 		for _, key := range wk.gone {
 			id, err := s.docID(wk.t, key)
 			if err != nil {
-				return fmt.Errorf("%s: %w", wk.t.name, err)
+				return fmt.Errorf("%s: %w", wk.t.id(), err)
 			}
 			models = append(models, mongo.NewDeleteOneModel().SetFilter(bson.D{{Key: "_id", Value: id}}))
 		}
 		models, err := s.rowModels(wk.t, wk.rows, models)
 		if err != nil {
-			return fmt.Errorf("%s: %w", wk.t.name, err)
+			return fmt.Errorf("%s: %w", wk.t.id(), err)
 		}
 		if err := s.write(ctx, wk.t, models); err != nil {
 			return err

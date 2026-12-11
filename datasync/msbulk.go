@@ -78,7 +78,7 @@ func (w *writer) msBulkUpsert(ctx context.Context, tx *sql.Tx, args []any) error
 	if w.msMerge == "" {
 		colls := make([]string, len(w.t.cols))
 		err := scanEach(ctx, tx, `SELECT name, COALESCE(collation_name, '') FROM sys.columns WHERE object_id = OBJECT_ID(@p1)`,
-			[]any{quoteIdent("sqlserver", w.t.out())}, func(r *sql.Rows) error {
+			[]any{dstRef("sqlserver", w.t)}, func(r *sql.Rows) error {
 				var col, coll string
 				if err := r.Scan(&col, &coll); err != nil {
 					return err

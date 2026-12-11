@@ -134,6 +134,14 @@ func rename(opts Options, family string, tables []*table) {
 		if n, ok := explicit[t.name]; ok {
 			t.to = n
 		}
+		switch family {
+		case "postgres", "mysql", "sqlserver":
+			t.dstSchema = t.schema
+		default:
+			if t.schema != "" {
+				t.to = t.schema + "_" + t.to
+			}
+		}
 		t.to = opts.Prefix + t.to
 		for _, c := range t.cols {
 			if c.added {
@@ -151,6 +159,11 @@ func rename(opts Options, family string, tables []*table) {
 // name into the form under which two names are the same object there.
 type folding struct {
 	tables, columns func(string) string
+}
+
+// target says e, a table inspected on the target, is where t is written.
+func (f folding) target(e, t *table) bool {
+	return f.tables(e.schema) == f.tables(t.dstSchema) && f.tables(e.name) == f.tables(t.out())
 }
 
 func exact(s string) string { return s }
@@ -208,24 +221,24 @@ func checkNames(family string, fold folding, tables []*table) []string {
 	seen := map[string]string{}
 	for _, t := range tables {
 		tooLong("table name", t.out())
-		k := fold.tables(t.out())
+		k := fold.tables(t.dstSchema) + "\x00" + fold.tables(t.out())
 		if prev, ok := seen[k]; ok {
-			problems = append(problems, fmt.Sprintf("tables %s and %s would be the same table %q on the target", prev, t.name, t.out()))
+			problems = append(problems, fmt.Sprintf("tables %s and %s would be the same table %q on the target", prev, t.id(), t.out()))
 		}
-		seen[k] = t.name
+		seen[k] = t.id()
 		cols := map[string]string{}
 		for _, c := range t.cols {
 			tooLong("column name", c.out())
 			k := fold.columns(c.out())
 			if prev, ok := cols[k]; ok {
-				problems = append(problems, fmt.Sprintf("%s: columns %s and %s would be the same column %q on the target", t.name, prev, c.name, c.out()))
+				problems = append(problems, fmt.Sprintf("%s: columns %s and %s would be the same column %q on the target", t.id(), prev, c.name, c.out()))
 			}
 			cols[k] = c.name
 		}
 		for _, x := range t.targetAdd {
 			tooLong("column name", x.name)
 			if prev, ok := cols[fold.columns(x.name)]; ok {
-				problems = append(problems, fmt.Sprintf("%s: --target-add %s would be the same column as %s on the target", t.name, x.name, prev))
+				problems = append(problems, fmt.Sprintf("%s: --target-add %s would be the same column as %s on the target", t.id(), x.name, prev))
 			}
 			cols[fold.columns(x.name)] = x.name
 		}

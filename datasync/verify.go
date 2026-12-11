@@ -67,7 +67,7 @@ func Verify(ctx context.Context, opts Options) ([]TableCheck, error) {
 	if err != nil {
 		return nil, fmt.Errorf("target: %w", err)
 	}
-	target, err := inspect(ctx, dst.conn, dst.family, true)
+	target, err := inspect(ctx, dst.conn, dst.family, true, schemas(tables, func(t *table) string { return t.dstSchema }))
 	if err != nil {
 		return nil, fmt.Errorf("target: %w", err)
 	}
@@ -75,7 +75,7 @@ func Verify(ctx context.Context, opts Options) ([]TableCheck, error) {
 	for _, t := range tables {
 		c, err := verifyTable(ctx, src, dst, t, target, fold, opts.Batch)
 		if err != nil {
-			return out, fmt.Errorf("%s: %w", t.name, err)
+			return out, fmt.Errorf("%s: %w", t.id(), err)
 		}
 		out = append(out, c)
 	}
@@ -84,7 +84,7 @@ func Verify(ctx context.Context, opts Options) ([]TableCheck, error) {
 
 // verifiedTables are the source's tables the job copies, with its rules.
 func verifiedTables(ctx context.Context, src *endpoint, cross bool, opts Options) ([]*table, error) {
-	all, err := inspect(ctx, src.conn, src.family, cross)
+	all, err := inspect(ctx, src.conn, src.family, cross, nil)
 	if err != nil {
 		return nil, fmt.Errorf("source: %w", err)
 	}
@@ -129,15 +129,15 @@ func verifyDocs(ctx context.Context, src *endpoint, opts Options) ([]TableCheck,
 	v := st.(docVerifier)
 	var out []TableCheck
 	for _, t := range tables {
-		check := TableCheck{Table: t.name}
+		check := TableCheck{Table: t.id()}
 		var ok bool
 		if check.Target, ok, err = v.count(ctx, t); err != nil {
-			return out, fmt.Errorf("%s: %w", t.name, err)
+			return out, fmt.Errorf("%s: %w", t.id(), err)
 		}
 		if !ok {
 			check.Problem = "the target has no " + t.out()
 		} else if err := compareRows(ctx, src, t, opts.Batch, &check, func(page []any) ([]rowDiff, error) { return v.compare(ctx, t, page) }); err != nil {
-			return out, fmt.Errorf("%s: %w", t.name, err)
+			return out, fmt.Errorf("%s: %w", t.id(), err)
 		}
 		out = append(out, check)
 	}
@@ -145,14 +145,14 @@ func verifyDocs(ctx context.Context, src *endpoint, opts Options) ([]TableCheck,
 }
 
 func verifyTable(ctx context.Context, src, dst *endpoint, t *table, target []*table, fold folding, batch int) (TableCheck, error) {
-	check := TableCheck{Table: t.name}
-	i := slices.IndexFunc(target, func(e *table) bool { return fold.tables(e.name) == fold.tables(t.out()) })
+	check := TableCheck{Table: t.id()}
+	i := slices.IndexFunc(target, func(e *table) bool { return fold.target(e, t) })
 	if i < 0 {
 		check.Problem = "the target has no table " + t.out()
 		return check, nil
 	}
 	tt := target[i]
-	probe := &table{name: tt.name}
+	probe := &table{schema: tt.schema, name: tt.name}
 	for _, c := range t.cols {
 		j := slices.IndexFunc(tt.cols, func(e *column) bool { return fold.columns(e.name) == fold.columns(c.out()) })
 		if j < 0 || tt.cols[j].err != nil {
@@ -168,7 +168,7 @@ func verifyTable(ctx context.Context, src, dst *endpoint, t *table, target []*ta
 	if err != nil {
 		return check, err
 	}
-	if err := dst.conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+quoteIdent(dst.family, tt.name)).Scan(&check.Target); err != nil {
+	if err := dst.conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+srcRef(dst.family, tt)).Scan(&check.Target); err != nil {
 		return check, err
 	}
 	keyIdx := keyIndexes(t)
@@ -303,7 +303,7 @@ func (w *writer) readTarget(ctx context.Context, probe *table, keyIdx []int, key
 	if w.dst.family != "sqlserver" {
 		casts = nil
 	}
-	q := "SELECT " + selectList(w.dst.family, probe) + " FROM " + quoteIdent(w.dst.family, probe.name) + " WHERE " + keyMatch(w.dst.family, names, len(keys), casts)
+	q := "SELECT " + selectList(w.dst.family, probe) + " FROM " + srcRef(w.dst.family, probe) + " WHERE " + keyMatch(w.dst.family, names, len(keys), casts)
 	rows, err := w.dst.conn.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err

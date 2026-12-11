@@ -15,6 +15,20 @@ func quoteIdent(family, name string) string {
 	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 }
 
+func tableRef(family, schema, name string) string {
+	if schema == "" {
+		return quoteIdent(family, name)
+	}
+	return quoteIdent(family, schema) + "." + quoteIdent(family, name)
+}
+
+// srcRef names t on its own connection: the source, or for a table read
+// from the target, the target.
+func srcRef(family string, t *table) string { return tableRef(family, t.schema, t.name) }
+
+// dstRef names t's target table.
+func dstRef(family string, t *table) string { return tableRef(family, t.dstSchema, t.out()) }
+
 func placeholder(family string, n int) string {
 	switch family {
 	case "postgres":
@@ -57,7 +71,7 @@ func pageQuery(family string, t *table, first bool, limit int) string {
 		fmt.Fprintf(&b, "TOP (%d) ", limit)
 	}
 	b.WriteString(selectList(family, t))
-	b.WriteString(" FROM " + quoteIdent(family, t.name))
+	b.WriteString(" FROM " + srcRef(family, t))
 	if t.where != "" {
 		b.WriteString(" WHERE (" + t.where + ")")
 		if !first {
@@ -139,11 +153,11 @@ func keyMatch(family string, names []string, n int, casts []string) string {
 // an engine of family src.
 func createTable(family, src string, t *table) (string, error) {
 	var b strings.Builder
-	b.WriteString("CREATE TABLE " + quoteIdent(family, t.out()) + " (\n")
+	b.WriteString("CREATE TABLE " + dstRef(family, t) + " (\n")
 	for _, c := range t.cols {
 		typ, err := columnType(family, src, c, keyBudget(family, t, c))
 		if err != nil {
-			return "", fmt.Errorf("%s.%s: %w", t.name, c.name, err)
+			return "", fmt.Errorf("%s.%s: %w", t.id(), c.name, err)
 		}
 		b.WriteString("  " + quoteIdent(family, c.out()) + " " + typ)
 		if family == "sqlserver" && src == "sqlserver" && c.collation != "" && c.dst == nil {
@@ -164,7 +178,7 @@ func createTable(family, src string, t *table) (string, error) {
 	}
 	for _, x := range t.targetAdd {
 		if x.typ == "" {
-			return "", fmt.Errorf("%s.%s: --target-add needs a type, in the target's SQL, for sync to create %s", t.name, x.name, t.out())
+			return "", fmt.Errorf("%s.%s: --target-add needs a type, in the target's SQL, for sync to create %s", t.id(), x.name, t.out())
 		}
 		b.WriteString("  " + quoteIdent(family, x.name) + " " + x.typ + ",\n")
 	}
@@ -228,7 +242,7 @@ func upsertSQL(family string, t *table, rows int, types []string) string {
 		b.WriteString(")")
 		return msMerge(t, b.String())
 	case "mysql":
-		b.WriteString("INSERT INTO " + q(t.out()) + " (" + strings.Join(cols, ", ") + ") VALUES ")
+		b.WriteString("INSERT INTO " + dstRef(family, t) + " (" + strings.Join(cols, ", ") + ") VALUES ")
 		values(false)
 		for _, c := range t.cols {
 			if !t.isKey(c) && cond == "" {
@@ -241,7 +255,7 @@ func upsertSQL(family string, t *table, rows int, types []string) string {
 		b.WriteString(" ON DUPLICATE KEY UPDATE " + strings.Join(sets, ", "))
 		return b.String()
 	}
-	b.WriteString("INSERT INTO " + q(t.out()) + " (" + strings.Join(cols, ", ") + ") VALUES ")
+	b.WriteString("INSERT INTO " + dstRef(family, t) + " (" + strings.Join(cols, ", ") + ") VALUES ")
 	values(false)
 	b.WriteString(" ON CONFLICT (" + strings.Join(keys, ", ") + ") DO ")
 	for _, c := range t.cols {
@@ -259,9 +273,9 @@ func upsertSQL(family string, t *table, rows int, types []string) string {
 			// target's row.
 			var match []string
 			for _, k := range keys {
-				match = append(match, "migrate_d."+k+" = "+q(t.out())+"."+k)
+				match = append(match, "migrate_d."+k+" = "+dstRef(family, t)+"."+k)
 			}
-			b.WriteString(" WHERE EXISTS (SELECT 1 FROM " + q(t.out()) + " AS migrate_d WHERE " + strings.Join(match, " AND ") + " AND (" + cond + "))")
+			b.WriteString(" WHERE EXISTS (SELECT 1 FROM " + dstRef(family, t) + " AS migrate_d WHERE " + strings.Join(match, " AND ") + " AND (" + cond + "))")
 		}
 	}
 	return b.String()
@@ -275,7 +289,7 @@ func upsertSQL(family string, t *table, rows int, types []string) string {
 func mysqlCondUpdate(t *table, rows int) string {
 	q := func(s string) string { return quoteIdent("mysql", s) }
 	var b strings.Builder
-	b.WriteString("UPDATE " + q(t.out()) + " JOIN (")
+	b.WriteString("UPDATE " + dstRef("mysql", t) + " JOIN (")
 	for r := range rows {
 		if r > 0 {
 			b.WriteString(" UNION ALL ")
@@ -296,9 +310,9 @@ func mysqlCondUpdate(t *table, rows int) string {
 	for i, c := range t.cols {
 		v := fmt.Sprintf("migrate_s.v%d", i+1)
 		if t.isKey(c) {
-			on = append(on, q(t.out())+"."+q(c.out())+" = "+v)
+			on = append(on, dstRef("mysql", t)+"."+q(c.out())+" = "+v)
 		} else {
-			sets = append(sets, q(t.out())+"."+q(c.out())+" = "+v)
+			sets = append(sets, dstRef("mysql", t)+"."+q(c.out())+" = "+v)
 		}
 	}
 	if len(sets) == 0 {
@@ -327,7 +341,7 @@ func msMerge(t *table, source string) string {
 		}
 	}
 	var b strings.Builder
-	b.WriteString("MERGE INTO " + q(t.out()) + " AS d USING " + source + " AS s (" + strings.Join(as, ", ") + ") ON " + strings.Join(on, " AND "))
+	b.WriteString("MERGE INTO " + dstRef("sqlserver", t) + " AS d USING " + source + " AS s (" + strings.Join(as, ", ") + ") ON " + strings.Join(on, " AND "))
 	if len(sets) > 0 {
 		b.WriteString(" WHEN MATCHED")
 		if t.targetWhere != "" {

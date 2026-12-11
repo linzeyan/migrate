@@ -70,7 +70,7 @@ type changeBatch struct {
 //
 // reset makes a table's checkpoint say nothing is copied yet.
 func newFeed(ctx context.Context, src *endpoint, opts Options, tables []*table, pos string, cross bool, states map[string]state, reset func(*table) error) (feed, error) {
-	copied := func(t *table) bool { _, ok := states[t.name]; return ok }
+	copied := func(t *table) bool { _, ok := states[t.id()]; return ok }
 	switch src.family {
 	case "mysql":
 		return newBinlogFeed(ctx, src, opts, tables, cross)
@@ -95,7 +95,7 @@ func checkFollow(ctx context.Context, src *endpoint, opts Options, tables []*tab
 		return fmt.Errorf("source: %w", err)
 	}
 	defer func() { _ = f.close() }()
-	if problems := f.check(ctx, changes.pos, func(t *table) bool { _, ok := states[t.name]; return ok }); len(problems) > 0 {
+	if problems := f.check(ctx, changes.pos, func(t *table) bool { _, ok := states[t.id()]; return ok }); len(problems) > 0 {
 		return fmt.Errorf("cannot follow changes:\n  %s", strings.Join(problems, "\n  "))
 	}
 	return nil
@@ -147,7 +147,7 @@ func applyChanges(ctx context.Context, src *endpoint, dst store, b changeBatch, 
 			work[i].empty = true
 			continue
 		}
-		id := c.t.name + "\x00" + fmt.Sprintf("%#v", c.key)
+		id := c.t.id() + "\x00" + fmt.Sprintf("%#v", c.key)
 		if seen[id] {
 			continue
 		}
@@ -159,7 +159,7 @@ func applyChanges(ctx context.Context, src *endpoint, dst store, b changeBatch, 
 		wk := &work[i]
 		var err error
 		if wk.rows, wk.gone, err = refetch(ctx, src, wk.t, keys[wk.t]); err != nil {
-			return 0, fmt.Errorf("source %s: %w", wk.t.name, err)
+			return 0, fmt.Errorf("source %s: %w", wk.t.id(), err)
 		}
 		n += int64(len(keys[wk.t]))
 	}
@@ -168,7 +168,7 @@ func applyChanges(ctx context.Context, src *endpoint, dst store, b changeBatch, 
 	}
 	if opts.Progress != nil {
 		for _, wk := range work {
-			opts.Progress(Progress{Table: wk.t.name, Changes: len(keys[wk.t]), Emptied: wk.empty})
+			opts.Progress(Progress{Table: wk.t.id(), Changes: len(keys[wk.t]), Emptied: wk.empty})
 		}
 	}
 	return n, nil
@@ -217,7 +217,7 @@ func (b *batcher) flush() error {
 // lostCapture is the error for a table whose capture disappeared since the
 // job last ran.
 func lostCapture(t *table) error {
-	return fmt.Errorf("%s was dropped or recreated on the source since the last run, so its changes in between are lost; copy it again", t.name)
+	return fmt.Errorf("%s was dropped or recreated on the source since the last run, so its changes in between are lost; copy it again", t.id())
 }
 
 // idleWait is how long a feed waits for more of the log before it applies
@@ -227,19 +227,19 @@ const idleWait = 200 * time.Millisecond
 // reshaped reports a synced table whose columns or key on the source no
 // longer match the ones the job started with.
 func reshaped(ctx context.Context, src *endpoint, cross bool, tables []*table, why string) error {
-	now, err := inspect(ctx, src.conn, src.family, cross)
+	now, err := inspect(ctx, src.conn, src.family, cross, schemas(tables, func(t *table) string { return t.schema }))
 	if err != nil {
 		return err
 	}
 	for _, t := range tables {
-		i := slices.IndexFunc(now, func(x *table) bool { return x.name == t.name })
+		i := slices.IndexFunc(now, func(x *table) bool { return x.schema == t.schema && x.name == t.name })
 		if i >= 0 && !sameShape(t, now[i]) {
 			if added := grown(t, now[i]); added != nil {
-				return &schemaChange{table: t.name, added: added}
+				return &schemaChange{table: t.id(), added: added}
 			}
 		}
 		if i < 0 || !sameShape(t, now[i]) {
-			return fmt.Errorf("%s changed on the source (%s); copy it again", t.name, why)
+			return fmt.Errorf("%s changed on the source (%s); copy it again", t.id(), why)
 		}
 	}
 	return nil
@@ -320,7 +320,7 @@ func refetch(ctx context.Context, src *endpoint, t *table, keys [][]any) ([]any,
 				args = append(args, keyArg(src.family, t.key[i].kind, t.key[i].native, v))
 			}
 		}
-		q := "SELECT " + selectList(src.family, t) + " FROM " + quoteIdent(src.family, t.name) +
+		q := "SELECT " + selectList(src.family, t) + " FROM " + srcRef(src.family, t) +
 			" WHERE (" + keyMatch(src.family, names, len(chunk), nil) + ")"
 		if t.where != "" {
 			q += " AND (" + t.where + ")"

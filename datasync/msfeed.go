@@ -411,7 +411,7 @@ func (f *msFeed) checkDDL(ctx context.Context, from, to []byte) error {
 	}
 	err := reshaped(ctx, f.src, f.cross, f.tables, abbrev(stmt.String))
 	if grew, ok := err.(*schemaChange); ok {
-		i := slices.IndexFunc(f.tables, func(t *table) bool { return t.name == grew.table })
+		i := slices.IndexFunc(f.tables, func(t *table) bool { return t.id() == grew.table })
 		if err := f.recapture(ctx, f.tables[i]); err != nil {
 			return err
 		}

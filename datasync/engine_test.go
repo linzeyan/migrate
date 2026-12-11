@@ -154,7 +154,7 @@ func TestCopyEngineSpecificTypesToEveryEngine(t *testing.T) {
 						t.Fatal(err)
 					}
 					defer e.conn.Close()
-					tables, err := inspect(ctx, e.conn, e.family, false)
+					tables, err := inspect(ctx, e.conn, e.family, false, nil)
 					if err != nil {
 						t.Fatal(err)
 					}

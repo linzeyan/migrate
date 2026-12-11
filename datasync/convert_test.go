@@ -165,7 +165,7 @@ func TestCopyConvertsToTheTypesAskedFor(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer ctxConn.conn.Close()
-				native, err := inspect(ctx, ctxConn.conn, df, false)
+				native, err := inspect(ctx, ctxConn.conn, df, false, nil)
 				if err != nil {
 					t.Fatal(err)
 				}

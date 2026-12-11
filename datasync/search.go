@@ -231,7 +231,7 @@ func (s *searchStore) addFields(ctx context.Context, t *table, props map[string]
 	if len(missing) == 0 {
 		return nil
 	}
-	if err := s.reset(ctx, t.name); err != nil {
+	if err := s.reset(ctx, t.id()); err != nil {
 		return err
 	}
 	t.recopy = true
@@ -590,7 +590,7 @@ func (s *searchStore) writePage(ctx context.Context, t *table, page []any, st st
 	if err != nil {
 		return err
 	}
-	return s.saveState(ctx, t.name, st.done, key, st.rows)
+	return s.saveState(ctx, t.id(), st.done, key, st.rows)
 }
 
 func (s *searchStore) writeChanges(ctx context.Context, work []tableChanges, pos string, total int64) error {
@@ -603,7 +603,7 @@ func (s *searchStore) writeChanges(ctx context.Context, work []tableChanges, pos
 			return err
 		}
 		if _, _, err := s.do(ctx, http.MethodPost, path+"/_delete_by_query?refresh=true&conflicts=proceed", []byte(`{"query":{"match_all":{}}}`)); err != nil {
-			return fmt.Errorf("%s: %w", wk.t.name, err)
+			return fmt.Errorf("%s: %w", wk.t.id(), err)
 		}
 	}
 	b := &bulk{s: s}
@@ -621,7 +621,7 @@ func (s *searchStore) writeChanges(ctx context.Context, work []tableChanges, pos
 			}
 		}
 		if err := s.addRows(ctx, b, wk.t, wk.rows); err != nil {
-			return fmt.Errorf("%s: %w", wk.t.name, err)
+			return fmt.Errorf("%s: %w", wk.t.id(), err)
 		}
 	}
 	if err := b.flush(ctx); err != nil {
