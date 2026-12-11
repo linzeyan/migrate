@@ -299,3 +299,11 @@ func TestSyncSeveralSchemas(t *testing.T) {
 		})
 	}
 }
+
+func TestCaptureNamesOfSchemaTablesDoNotCollide(t *testing.T) {
+	a := captureName(&table{schema: "a_b", name: "c"}, 0)
+	b := captureName(&table{schema: "a", name: "b_c"}, 0)
+	if a == b {
+		t.Fatalf("a_b.c and a.b_c share the capture instance %s, so one table would read the other's changes", a)
+	}
+}

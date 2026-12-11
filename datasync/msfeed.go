@@ -210,11 +210,13 @@ func (f *msFeed) recapture(ctx context.Context, t *table) error {
 // tell them from ones it found: n is 0, or 1 for the second instance
 // change data capture allows a table, which recapture alternates with. A
 // table of Options.Schemas has its schema in the name, as tables of the
-// same name in two schemas each have one.
+// same name in two schemas each have one, and a hash of both, as a_b.c and
+// a.b_c would otherwise get the same name.
 func captureName(t *table, n int) string {
 	table := t.name
 	if t.schema != "" {
-		table = t.schema + "_" + t.name
+		sum := sha256.Sum256([]byte(t.schema + "\x00" + t.name))
+		table = t.schema + "_" + t.name + "_" + hex.EncodeToString(sum[:4])
 	}
 	name, suffix := StateTable+"_"+table, ""
 	if n > 0 {
