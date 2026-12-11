@@ -77,6 +77,8 @@ func TestPerfSeed(t *testing.T) {
 			'name ' || i || ' ' || md5(i::text), repeat(md5(i::text) || md5((i + 1)::text), 32),
 			jsonb_build_object('id', i, 'tags', jsonb_build_array('a', 'b', md5(i::text)), 'nested', jsonb_build_object('x', i % 7, 'y', repeat('z', 400)))
 			FROM generate_series(1, ` + rows + `) i`,
+		`CREATE INDEX wide_a ON wide (a)`,
+		`CREATE UNIQUE INDEX wide_h ON wide (h)`,
 		`ANALYZE wide`,
 	} {
 		if _, err := db.Exec(q); err != nil {
@@ -98,7 +100,144 @@ func perfOptions(t *testing.T) Options {
 	if b := os.Getenv("PERF_BATCH"); b != "" {
 		opts.Batch, _ = strconv.Atoi(b)
 	}
+	opts.Prefix = os.Getenv("PERF_PREFIX")
+	if os.Getenv("PERF_RULES") != "" {
+		now := map[string]string{"postgres": "now()", "mysql": "NOW(6)", "sqlserver": "SYSUTCDATETIME()", "sqlite": "CURRENT_TIMESTAMP"}
+		stamp := map[string]string{"postgres": "timestamptz", "mysql": "datetime(6)", "sqlserver": "datetime2", "sqlite": "TEXT"}
+		opts.Where = map[string]string{"wide": "a < 900"}
+		opts.Columns = map[string][]string{"wide": {"id", "a", "b", "f", "h", "body", "doc"}}
+		opts.Rename = map[string]string{"wide.h": "name"}
+		opts.Add = map[string]Computed{"wide.twice": {Type: "bigint", Expr: "b * 2"}}
+		opts.Indexes = true
+		if opts.Target != nil {
+			f := opts.TargetDialect.Family()
+			opts.TargetWhere = map[string]string{"wide": "a >= 0"}
+			opts.TargetAdd = map[string]Computed{"wide.synced_at": {Type: stamp[f], Expr: now[f]}}
+		}
+	}
 	return opts
+}
+
+func perfReport(t *testing.T, test string, opts Options, rows int64, d time.Duration, peakHeap uint64) {
+	t.Helper()
+	report(t, map[string]any{"test": test, "src": opts.SourceDialect.Name(), "dst": perfEnv(t, "PERF_DST_NAME"),
+		"rules": os.Getenv("PERF_RULES") != "", "rows": rows, "seconds": d.Seconds(), "rows_per_s": float64(rows) / d.Seconds(),
+		"peak_rss_mb": procStatus("VmHWM") >> 20, "peak_heap_inuse_mb": peakHeap >> 20})
+}
+
+// heapSampler records the peak heap in use until stopped.
+func heapSampler() (stop func() uint64) {
+	done := make(chan struct{})
+	peak := make(chan uint64)
+	go func() {
+		var p uint64
+		tick := time.NewTicker(200 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			var ms runtime.MemStats
+			runtime.ReadMemStats(&ms)
+			p = max(p, ms.HeapInuse)
+			select {
+			case <-done:
+				peak <- p
+				return
+			case <-tick.C:
+			}
+		}
+	}()
+	return func() uint64 { close(done); return <-peak }
+}
+
+// TestPerfVerify compares the wide table on the source with what a copy
+// wrote to the target.
+func TestPerfVerify(t *testing.T) {
+	opts := perfOptions(t)
+	stop := heapSampler()
+	start := time.Now()
+	res, err := Verify(context.Background(), opts)
+	d := time.Since(start)
+	peak := stop()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res) != 1 || res[0].Problem != "" || res[0].Missing+res[0].Different+res[0].Extra != 0 {
+		t.Fatalf("verify after a copy must find no differences: %+v", res)
+	}
+	perfReport(t, "verify", opts, res[0].Rows, d, peak)
+}
+
+// TestPerfCheck runs every check a sync runs, including reading every
+// source value a narrowing --type could change.
+func TestPerfCheck(t *testing.T) {
+	opts := perfOptions(t)
+	opts.Types = map[string]string{"wide.a": "smallint", "wide.b": "integer"}
+	stop := heapSampler()
+	start := time.Now()
+	err := Check(context.Background(), opts)
+	d := time.Since(start)
+	peak := stop()
+	if err != nil {
+		t.Fatalf("every value fits the narrower types, the check must pass: %v", err)
+	}
+	perfReport(t, "check", opts, 0, d, peak)
+}
+
+// TestPerfSchemas copies the wide tables of PERF_SCHEMAS (comma-separated
+// PostgreSQL schemas) at the same time, as --schemas does.
+func TestPerfSchemas(t *testing.T) {
+	schemas := strings.Split(perfEnv(t, "PERF_SCHEMAS"), ",")
+	srcURL, dstURL := perfEnv(t, "PERF_SRC_URL"), perfEnv(t, "PERF_DST_URL")
+	var total atomic.Int64
+	stop := heapSampler()
+	start := time.Now()
+	errs := make(chan error, len(schemas))
+	for _, s := range schemas {
+		go func() {
+			su := srcURL + "&search_path=" + s
+			du := dstURL + "&search_path=" + s
+			src, srcD := perfOpen(t, su)
+			dst, dstD := perfOpen(t, du)
+			if _, err := dst.Exec("CREATE SCHEMA IF NOT EXISTS " + s); err != nil {
+				errs <- err
+				return
+			}
+			var last int64
+			errs <- Copy(context.Background(), Options{Source: src, SourceDialect: srcD, Target: dst, TargetDialect: dstD,
+				Tables: []string{"wide"}, Job: "schemas/" + s, Progress: func(p Progress) {
+					if p.Note == "" {
+						total.Add(p.Rows - last)
+						last = p.Rows
+					}
+				}})
+		}()
+	}
+	for range schemas {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	d := time.Since(start)
+	peak := stop()
+	report(t, map[string]any{"test": "schemas", "schemas": len(schemas), "rows": total.Load(), "seconds": d.Seconds(),
+		"rows_per_s": float64(total.Load()) / d.Seconds(), "peak_rss_mb": procStatus("VmHWM") >> 20, "peak_heap_inuse_mb": peak >> 20})
+}
+
+// TestPerfSeedSchemas splits the wide table into the PERF_SCHEMAS schemas.
+func TestPerfSeedSchemas(t *testing.T) {
+	db, _ := perfOpen(t, perfEnv(t, "PERF_SEED_URL"))
+	schemas := strings.Split(perfEnv(t, "PERF_SCHEMAS"), ",")
+	for i, s := range schemas {
+		for _, q := range []string{
+			`DROP SCHEMA IF EXISTS ` + s + ` CASCADE`,
+			`CREATE SCHEMA ` + s,
+			fmt.Sprintf(`CREATE TABLE %s.wide AS SELECT * FROM public.wide WHERE id %% %d = %d`, s, len(schemas), i),
+			`ALTER TABLE ` + s + `.wide ADD PRIMARY KEY (id)`,
+		} {
+			if _, err := db.Exec(q); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 }
 
 // TestPerfCopy copies the wide table and reports rows per second and the
@@ -108,7 +247,9 @@ func TestPerfCopy(t *testing.T) {
 	var rows int64
 	var peakHeap uint64
 	opts.Progress = func(p Progress) {
-		rows = p.Rows
+		if p.Note == "" {
+			rows = p.Rows
+		}
 		var ms runtime.MemStats
 		runtime.ReadMemStats(&ms)
 		peakHeap = max(peakHeap, ms.HeapInuse)
@@ -117,10 +258,7 @@ func TestPerfCopy(t *testing.T) {
 	if err := Copy(context.Background(), opts); err != nil {
 		t.Fatal(err)
 	}
-	d := time.Since(start)
-	report(t, map[string]any{"test": "copy", "src": opts.SourceDialect.Name(), "dst": perfEnv(t, "PERF_DST_NAME"),
-		"rows": rows, "seconds": d.Seconds(), "rows_per_s": float64(rows) / d.Seconds(),
-		"peak_rss_mb": procStatus("VmHWM") >> 20, "peak_heap_inuse_mb": peakHeap >> 20})
+	perfReport(t, "copy", opts, rows, time.Since(start), peakHeap)
 }
 
 // TestPerfFollow runs Sync for PERF_SECONDS while a writer updates,

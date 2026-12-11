@@ -258,3 +258,14 @@ func TestCopyRefusesCharactersATargetColumnCannotStore(t *testing.T) {
 		})
 	}
 }
+
+func TestSQLServerTypeRequestTakesIntegerSynonym(t *testing.T) {
+	src, dst := testdb.Open(t, "sqlite"), testdb.Open(t, "sqlserver")
+	exec(t, src, `CREATE TABLE syn (id INTEGER PRIMARY KEY, v BIGINT)`)
+	exec(t, src, `INSERT INTO syn VALUES (1, 7)`)
+	err := Copy(context.Background(), Options{Source: src.DB, SourceDialect: src.Dialect, Target: dst.DB,
+		TargetDialect: dst.Dialect, Types: map[string]string{"syn.v": "integer"}, Job: "syn"})
+	if err != nil {
+		t.Fatalf("integer is how T-SQL also spells int: %v", err)
+	}
+}

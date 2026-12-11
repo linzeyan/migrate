@@ -24,8 +24,11 @@ type store interface {
 	// prepare names the tables for the target, checks that every value will
 	// fit before anything is written, and makes room for checkpoints.
 	prepare(ctx context.Context, src *endpoint, opts Options, tables []*table) error
-	// createTables makes the tables, indexes or collections the job writes.
+	// createTables makes the tables or collections the job writes.
 	createTables(ctx context.Context, tables []*table) error
+	// addIndexes creates the indexes of tables the target does not hold
+	// yet, after the copy, so that rows go in without updating them.
+	addIndexes(ctx context.Context, tables []*table) error
 	// pageSize is how many rows of t one page holds.
 	pageSize(t *table) int
 	// writePage writes a page of t's canonical rows and t's checkpoint st.
@@ -65,6 +68,8 @@ type sqlStore struct {
 	batch   int
 	fold    folding
 	writers map[*table]*writer
+	// indexed names the target tables of the tables that have indexes.
+	indexed []*table
 	// check makes createTables report what it would refuse, and write
 	// nothing.
 	check bool
@@ -122,23 +127,19 @@ func (s *sqlStore) createTables(ctx context.Context, tables []*table) error {
 	if s.check {
 		return s.checkTables(tables, existing)
 	}
-	var had []*table
 	for _, t := range tables {
-		if name, _, ok := missingColumns(t, existing, s.fold); ok && len(t.indexes) > 0 {
-			had = append(had, &table{name: name})
-		}
 		if err := ensureTable(ctx, s.dst, s.src, t, existing, s.fold, func() error { return s.reset(ctx, t.name) }); err != nil {
 			return err
 		}
-	}
-	if err := s.addIndexes(ctx, tables, had); err != nil {
-		return err
 	}
 	created, err := inspect(ctx, s.dst.conn, s.dst.family, true)
 	if err != nil {
 		return fmt.Errorf("target: %w", err)
 	}
 	for _, t := range tables {
+		if name, _, ok := missingColumns(t, created, s.fold); ok && len(t.indexes) > 0 {
+			s.indexed = append(s.indexed, &table{name: name})
+		}
 		if s.writers[t], err = newWriter(s.dst, s.src, t, targetSpecs(t, created, s.fold), s.batch); err != nil {
 			return err
 		}
@@ -146,16 +147,14 @@ func (s *sqlStore) createTables(ctx context.Context, tables []*table) error {
 	return nil
 }
 
-// addIndexes creates the indexes of tables that their target tables in had,
-// which existed before this run, do not hold yet.
-func (s *sqlStore) addIndexes(ctx context.Context, tables, had []*table) error {
-	if len(had) == 0 {
+func (s *sqlStore) addIndexes(ctx context.Context, tables []*table) error {
+	if len(s.indexed) == 0 {
 		return nil
 	}
-	if err := inspectIndexes(ctx, s.dst.conn, s.dst.family, had); err != nil {
+	if err := inspectIndexes(ctx, s.dst.conn, s.dst.family, s.indexed); err != nil {
 		return fmt.Errorf("target: %w", err)
 	}
-	for _, h := range had {
+	for _, h := range s.indexed {
 		for _, t := range tables {
 			if s.fold.tables(t.out()) == s.fold.tables(h.name) {
 				createIndexes(ctx, s.dst, s.src, t, h.indexes, s.fold)
@@ -199,7 +198,7 @@ func (s *sqlStore) writePage(ctx context.Context, t *table, page []any, st state
 		return err
 	}
 	return inTx(ctx, s.dst, func(tx *sql.Tx) error {
-		if err := s.writers[t].upsert(ctx, tx, page); err != nil {
+		if err := s.writers[t].upsert(ctx, tx, page, t.created); err != nil {
 			return err
 		}
 		return saveState(ctx, tx, s.dst, s.job, t.name, st.done, key, st.rows)
@@ -223,7 +222,7 @@ func (s *sqlStore) writeChanges(ctx context.Context, work []tableChanges, pos st
 			if err := w.delete(ctx, tx, wk.gone); err != nil {
 				return fmt.Errorf("%s: %w", wk.t.name, err)
 			}
-			if err := w.upsert(ctx, tx, wk.rows); err != nil {
+			if err := w.upsert(ctx, tx, wk.rows, false); err != nil {
 				return fmt.Errorf("%s: %w", wk.t.name, err)
 			}
 		}

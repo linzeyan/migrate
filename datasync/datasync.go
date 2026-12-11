@@ -122,7 +122,8 @@ type Options struct {
 	// Indexes copies the source tables' secondary indexes and unique
 	// constraints on plain columns to the tables of a SQL target, and to
 	// MongoDB collections. A target table that exists gets those it has no
-	// index on the same columns for. An index that cannot be copied is
+	// index on the same columns for. Indexes are created after the copy,
+	// before following changes. An index that cannot be copied is
 	// reported in Progress.Note. A unique index is copied as a plain one on
 	// a table with TargetWhere or OnDelete, which can leave rows the source
 	// no longer has.
@@ -364,16 +365,23 @@ func runOnce(ctx context.Context, opts Options, following bool) error {
 	if err := dst.createTables(ctx, tables); err != nil {
 		return err
 	}
+	noted := make([]int, len(tables))
+	note := func() {
+		for i, t := range tables {
+			if opts.Progress != nil {
+				for _, n := range t.notes[noted[i]:] {
+					opts.Progress(Progress{Table: t.name, Note: n})
+				}
+			}
+			noted[i] = len(t.notes)
+		}
+	}
 	for _, t := range tables {
 		if t.recopy {
 			states[t.name] = state{}
 		}
-		if opts.Progress != nil {
-			for _, n := range t.notes {
-				opts.Progress(Progress{Table: t.name, Note: n})
-			}
-		}
 	}
+	note()
 	for _, t := range tables {
 		st := states[t.name]
 		if st.done {
@@ -386,6 +394,10 @@ func runOnce(ctx context.Context, opts Options, following bool) error {
 			return fmt.Errorf("copy %s: %w", t.name, err)
 		}
 	}
+	if err := dst.addIndexes(ctx, tables); err != nil {
+		return err
+	}
+	note()
 	if f == nil {
 		return nil
 	}
@@ -636,7 +648,7 @@ func ensureTable(ctx context.Context, dst *endpoint, srcFamily string, t *table,
 		}
 		return fmt.Errorf("create %s on the target: %w\n%s", t.out(), err, ddl)
 	}
-	createIndexes(ctx, dst, srcFamily, t, nil, fold)
+	t.created = true
 	return nil
 }
 
@@ -941,6 +953,8 @@ type writer struct {
 	specs []*column
 	limit int
 	full  string
+	// msMerge is the MERGE msBulkUpsert runs, built on first use.
+	msMerge string
 }
 
 func newWriter(dst *endpoint, srcFamily string, t *table, specs []*column, batch int) (*writer, error) {
@@ -982,8 +996,9 @@ func (w *writer) value(i int, v any) (any, error) {
 	return b, nil
 }
 
-// upsert writes page, canonical values row after row.
-func (w *writer) upsert(ctx context.Context, tx *sql.Tx, page []any) error {
+// upsert writes page, canonical values row after row. fresh says the
+// target holds none of them yet, so Options.TargetWhere has no row to test.
+func (w *writer) upsert(ctx context.Context, tx *sql.Tx, page []any, fresh bool) error {
 	per := len(w.t.cols)
 	for len(page) > 0 {
 		n := min(len(page)/per, w.limit)
@@ -994,29 +1009,35 @@ func (w *writer) upsert(ctx context.Context, tx *sql.Tx, page []any) error {
 				return err
 			}
 		}
-		stmt := w.full
-		if n < w.limit {
-			stmt = upsertSQL(w.dst.family, w.t, n, w.types)
-		}
 		idx := keyIndexes(w.t)
 		keys := make([][]any, n)
 		for r := range n {
 			keys[r] = rowKey(idx, page, r*per)
 		}
 		var frozen map[string]bool
-		if w.t.targetWhere != "" && len(w.t.targetAdd) > 0 {
+		if w.t.targetWhere != "" && len(w.t.targetAdd) > 0 && !fresh {
 			var err error
 			if frozen, err = w.frozen(ctx, tx, keys); err != nil {
 				return fmt.Errorf("--target-where: %w", err)
 			}
 		}
-		if w.dst.family == "mysql" && w.t.targetWhere != "" {
+		if w.dst.family == "mysql" && w.t.targetWhere != "" && !fresh {
 			if _, err := tx.ExecContext(ctx, mysqlCondUpdate(w.t, n), args...); err != nil {
 				return err
 			}
 		}
-		if _, err := tx.ExecContext(ctx, stmt, args...); err != nil {
-			return err
+		if w.dst.family == "sqlserver" && n >= msBulkRows {
+			if err := w.msBulkUpsert(ctx, tx, args); err != nil {
+				return err
+			}
+		} else {
+			stmt := w.full
+			if n < w.limit {
+				stmt = upsertSQL(w.dst.family, w.t, n, w.types)
+			}
+			if _, err := tx.ExecContext(ctx, stmt, args...); err != nil {
+				return err
+			}
 		}
 		if len(w.t.targetAdd) > 0 {
 			written := slices.DeleteFunc(keys, func(k []any) bool { return frozen[keyText(w.t, k)] })

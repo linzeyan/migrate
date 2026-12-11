@@ -223,44 +223,10 @@ func upsertSQL(family string, t *table, rows int, types []string) string {
 	cond := t.targetWhere
 	switch family {
 	case "sqlserver":
-		// The values are named v1, v2, … so that a condition's bare column
-		// names can only mean the target's columns.
-		alias := func(i int) string { return fmt.Sprintf("s.[v%d]", i+1) }
-		as := make([]string, len(cols))
-		for i := range cols {
-			as[i] = fmt.Sprintf("[v%d]", i+1)
-		}
-		b.WriteString("MERGE INTO " + q(t.out()) + " AS d USING (VALUES ")
+		b.WriteString("(VALUES ")
 		values(true)
-		b.WriteString(") AS s (" + strings.Join(as, ", ") + ") ON ")
-		n := 0
-		for i, c := range t.cols {
-			if t.isKey(c) {
-				if n > 0 {
-					b.WriteString(" AND ")
-				}
-				n++
-				b.WriteString("d." + q(c.out()) + " = " + alias(i))
-			}
-		}
-		for i, c := range t.cols {
-			if !t.isKey(c) {
-				sets = append(sets, "d."+q(c.out())+" = "+alias(i))
-			}
-		}
-		if len(sets) > 0 {
-			b.WriteString(" WHEN MATCHED")
-			if cond != "" {
-				b.WriteString(" AND (" + cond + ")")
-			}
-			b.WriteString(" THEN UPDATE SET " + strings.Join(sets, ", "))
-		}
-		src := make([]string, len(cols))
-		for i := range cols {
-			src[i] = alias(i)
-		}
-		b.WriteString(" WHEN NOT MATCHED THEN INSERT (" + strings.Join(cols, ", ") + ") VALUES (" + strings.Join(src, ", ") + ");")
-		return b.String()
+		b.WriteString(")")
+		return msMerge(t, b.String())
 	case "mysql":
 		b.WriteString("INSERT INTO " + q(t.out()) + " (" + strings.Join(cols, ", ") + ") VALUES ")
 		values(false)
@@ -340,4 +306,49 @@ func mysqlCondUpdate(t *table, rows int) string {
 	}
 	b.WriteString(strings.Join(on, " AND ") + " SET " + strings.Join(sets, ", ") + " WHERE (" + t.targetWhere + ")")
 	return b.String()
+}
+
+// msMerge is the MERGE that upserts the rows of source, a derived table
+// with a column for each of t's columns. They are named v1, v2, … so that
+// a condition's bare column names can only mean the target's columns.
+func msMerge(t *table, source string) string {
+	q := func(s string) string { return quoteIdent("sqlserver", s) }
+	alias := func(i int) string { return fmt.Sprintf("s.[v%d]", i+1) }
+	as := make([]string, len(t.cols))
+	cols := make([]string, len(t.cols))
+	src := make([]string, len(t.cols))
+	var on, sets []string
+	for i, c := range t.cols {
+		as[i], cols[i], src[i] = fmt.Sprintf("[v%d]", i+1), q(c.out()), alias(i)
+		if t.isKey(c) {
+			on = append(on, "d."+q(c.out())+" = "+alias(i))
+		} else {
+			sets = append(sets, "d."+q(c.out())+" = "+alias(i))
+		}
+	}
+	var b strings.Builder
+	b.WriteString("MERGE INTO " + q(t.out()) + " AS d USING " + source + " AS s (" + strings.Join(as, ", ") + ") ON " + strings.Join(on, " AND "))
+	if len(sets) > 0 {
+		b.WriteString(" WHEN MATCHED")
+		if t.targetWhere != "" {
+			b.WriteString(" AND (" + t.targetWhere + ")")
+		}
+		b.WriteString(" THEN UPDATE SET " + strings.Join(sets, ", "))
+	}
+	b.WriteString(" WHEN NOT MATCHED THEN INSERT (" + strings.Join(cols, ", ") + ") VALUES (" + strings.Join(src, ", ") + ");")
+	return b.String()
+}
+
+// msMergeSQL is msMerge over the staging table stage, its values cast to
+// the target's column types and, for text, given the target column's
+// collation: a staging column's collation would conflict with it.
+func msMergeSQL(t *table, types, collations []string, stage string) string {
+	sel := make([]string, len(t.cols))
+	for i := range t.cols {
+		sel[i] = fmt.Sprintf("CAST([v%d] AS %s)", i+1, types[i])
+		if collations[i] != "" {
+			sel[i] += " COLLATE " + collations[i]
+		}
+	}
+	return msMerge(t, "(SELECT "+strings.Join(sel, ", ")+" FROM "+stage+")")
 }

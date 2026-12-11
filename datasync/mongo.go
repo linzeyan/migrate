@@ -1,6 +1,7 @@
 package datasync
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -173,7 +174,6 @@ func (s *mongoStore) createTables(ctx context.Context, tables []*table) error {
 			names = append(names, c.out())
 		}
 		s.fields[t.name] = names
-		s.createIndexes(ctx, t)
 		if !t.grow {
 			continue
 		}
@@ -190,6 +190,13 @@ func (s *mongoStore) createTables(ctx context.Context, tables []*table) error {
 			}
 			t.recopy = true
 		}
+	}
+	return nil
+}
+
+func (s *mongoStore) addIndexes(ctx context.Context, tables []*table) error {
+	for _, t := range tables {
+		s.createIndexes(ctx, t)
 	}
 	return nil
 }
@@ -399,7 +406,7 @@ func (s *mongoStore) compare(ctx context.Context, t *table, page []any) ([]rowDi
 					return nil, err
 				}
 			}
-			if inW != inG || inW && rawText(w) != rawText(y) {
+			if inW != inG || inW && (w.Type != y.Type || !bytes.Equal(w.Value, y.Value)) {
 				diffs = append(diffs, rowDiff{row: row, what: fmt.Sprintf("%s: source %s, target %s", c.out(), bsonText(w, inW), bsonText(y, inG))})
 				break
 			}

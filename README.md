@@ -371,7 +371,8 @@ problem — when one has none or uses a type it cannot carry (PostgreSQL ranges,
 geometry types). Only the primary key is created on the target, unless
 `--indexes` also creates the other indexes and unique constraints on plain
 columns (and on MongoDB collections), on the tables sync creates and on those
-that exist but have no index on the same columns; one with an expression, a
+that exist but have no index on the same columns, after the rows are copied
+so that the copy does not update them row by row; one with an expression, a
 condition or included columns, one whose name a different index has, or one
 the target refuses, is reported and skipped. Rows that trade unique values while sync follows them
 are written without the target refusing them. Foreign keys, defaults and

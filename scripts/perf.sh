@@ -9,16 +9,20 @@
 # 3 GB (at most two run at once: the pair being measured). PostgreSQL is
 # seeded with ROWS (default 1000000) wide rows (about 2.7 KB each: numbers,
 # timestamps, a 2 KB text and a 0.5 KB JSON); then for each engine:
-# postgres -> engine copy, engine -> postgres copy, and engine -> postgres
-# following changes for FOLLOW_SECONDS (default 300) while a writer changes
-# rows. ENGINES defaults to postgres mysql mariadb sqlserver sqlite
+# postgres -> engine copy and verify; for SQL engines also check (with
+# narrowing --type), a copy and verify with every rule (where, columns,
+# rename, add, target-where, target-add, indexes), engine -> postgres copy,
+# and engine -> postgres following changes for FOLLOW_SECONDS (default 300)
+# while a writer changes rows. Last, the table split into three schemas is
+# copied the way --schemas does, all at once. Each SQL engine (and SQLite)
+# also runs diff over a 300-table schema (diff/perf_test.go). ENGINES defaults to postgres mysql mariadb sqlserver sqlite
 # elasticsearch opensearch mongodb (the last three are targets only).
 #
 # Needs docker with at least 4 CPUs (CPU ids 0-3), rg, and the images that
-# scripts/with-dbs.sh uses; the measure-perf workflow runs it on a GitHub
-# runner (4 vCPUs, 16 GB, amd64). Results: OUT_DIR/results.jsonl (one PERF
-# line per run), OUT_DIR/NN-*.log per step, *.cpu / *.mem profiles, and
-# OUT_DIR/summary.txt. Run from the repo root.
+# scripts/with-dbs.sh uses. Results, replacing those of an earlier run in
+# OUT_DIR: OUT_DIR/results.jsonl (one PERF line per run), OUT_DIR/NN-*.log
+# per step, *.cpu / *.mem profiles, and OUT_DIR/summary.txt. Run from the
+# repo root.
 set -u
 
 OUT=${1:?usage: perf.sh OUT_DIR [ROWS] [FOLLOW_SECONDS] [ENGINES...]}
@@ -29,6 +33,7 @@ ENGINES=("$@")
 [ ${#ENGINES[@]} -eq 0 ] && ENGINES=(postgres mysql mariadb sqlserver sqlite elasticsearch opensearch mongodb)
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
+rm -f "$OUT"/*.db "$OUT/results.jsonl" "$OUT/summary.txt"
 NET=migrate-perf
 PW=Migrate_Perf1
 DBCPU=(--cpuset-cpus 2,3 --memory 3g --memory-swap 3g)
@@ -86,8 +91,11 @@ start_db() { # engine
         -e "MSSQL_SA_PASSWORD=$PW" -e MSSQL_AGENT_ENABLED=true mcr.microsoft.com/mssql/server:2022-latest >/dev/null &&
         ready perf-mssql /opt/mssql-tools18/bin/sqlcmd -C -b -S 127.0.0.1 -U sa -P "$PW" -Q \
           "IF DB_ID('perf') IS NULL CREATE DATABASE perf" &&
-        docker exec perf-mssql /opt/mssql-tools18/bin/sqlcmd -C -b -S 127.0.0.1 -U sa -P "$PW" -d perf -Q \
-          "EXEC sp_configure 'max text repl size', -1; RECONFIGURE; EXEC sys.sp_cdc_enable_db; EXEC sys.sp_cdc_add_job @job_type = N'capture', @pollinginterval = 1" ;;
+        ready perf-mssql /opt/mssql-tools18/bin/sqlcmd -C -b -S 127.0.0.1 -U sa -P "$PW" -d perf -Q \
+          "EXEC sp_configure 'max text repl size', -1; RECONFIGURE;
+           IF (SELECT is_cdc_enabled FROM sys.databases WHERE name = 'perf') = 0 EXEC sys.sp_cdc_enable_db;
+           IF NOT EXISTS (SELECT 1 FROM msdb.dbo.sysjobs WHERE name = N'cdc.perf_capture')
+             EXEC sys.sp_cdc_add_job @job_type = N'capture', @pollinginterval = 1" ;;
     elasticsearch)
       docker run -d --name perf-es --network "$NET" "${DBCPU[@]}" -e discovery.type=single-node -e xpack.security.enabled=false \
         -e ES_JAVA_OPTS='-Xms1536m -Xmx1536m' docker.elastic.co/elasticsearch/elasticsearch:8.19.4 >/dev/null &&
@@ -127,15 +135,17 @@ pgdb() { docker exec perf-pg psql -q -U postgres -c "DROP DATABASE IF EXISTS $1"
 
 perf() { # profile name, test, env assignments...
   local prof=$1 test=$2; shift 2
-  local envs=() kv
+  local envs=() kv bin=perf.test
+  [ "$test" = TestPerfDiff ] && bin=perf-diff.test
   for kv in "$@"; do envs+=(-e "$kv"); done
   docker run --rm --network "$NET" --cpuset-cpus 0,1 --memory 2g --memory-swap 2g \
     -v "$PWD/build:/bin/perf:ro" -v "$OUT:/out" "${envs[@]}" alpine:latest \
-    /bin/perf/perf.test -test.run "^$test\$" -test.v -test.timeout 6h -test.count 1 \
+    "/bin/perf/$bin" -test.run "^$test\$" -test.v -test.timeout 6h -test.count 1 \
     -test.cpuprofile "/out/$prof.cpu" -test.memprofile "/out/$prof.mem"
 }
 
 run_step build env GOOS=linux GOARCH="$(go env GOARCH)" CGO_ENABLED=0 go test -c -tags perf -o build/perf.test ./datasync || exit 1
+run_step build-diff env GOOS=linux GOARCH="$(go env GOARCH)" CGO_ENABLED=0 go test -c -tags perf -o build/perf-diff.test ./diff || exit 1
 docker network create "$NET" >/dev/null 2>&1
 log "spec: migrate cpuset 0,1 2g; each database cpuset 2,3 3g; rows=$ROWS follow=${FOLLOW}s"
 run_step start-postgres start_db postgres || exit 1
@@ -145,14 +155,27 @@ for e in "${ENGINES[@]}"; do
   if [ "$e" != postgres ] && [ "$e" != sqlite ]; then
     run_step "start-$e" start_db "$e" || continue
   fi
+  case $e in
+    postgres) dev="$(url postgres postgres)" ;;
+    mysql|mariadb) dev="$(url "$e" "")" ;;
+    sqlserver) dev="sqlserver://sa:$PW@perf-mssql:1433" ;;
+    sqlite) dev="sqlite:///out/diff-dev.db" ;;
+    *) dev= ;;
+  esac
+  [ -n "$dev" ] && run_step "diff-$e" perf "diff-$e" TestPerfDiff "PERF_DEV_URL=$dev"
   db=perf
   [ "$e" = postgres ] && { db=copy_pg; pgdb copy_pg >/dev/null; }
   [ "$e" = mongodb ] && db=perf
-  run_step "copy-postgres-to-$e" perf "pg-to-$e" TestPerfCopy "PERF_SRC_URL=$(url postgres postgres)" \
-    "PERF_DST_URL=$(url "$e" "$db")" "PERF_DST_NAME=$e" "PERF_JOB=to_$e"
+  to=("PERF_SRC_URL=$(url postgres postgres)" "PERF_DST_URL=$(url "$e" "$db")" "PERF_DST_NAME=$e" "PERF_JOB=to_$e")
+  run_step "copy-postgres-to-$e" perf "pg-to-$e" TestPerfCopy "${to[@]}"
+  run_step "verify-postgres-to-$e" perf "verify-pg-to-$e" TestPerfVerify "${to[@]}"
   case $e in
     elasticsearch|opensearch|mongodb) stop_db "$e"; continue ;;
   esac
+  run_step "check-postgres-to-$e" perf "check-pg-to-$e" TestPerfCheck "${to[@]}" "PERF_JOB=check_$e" "PERF_PREFIX=check_"
+  rules=("${to[@]}" "PERF_JOB=rules_$e" "PERF_PREFIX=rules_" "PERF_RULES=1")
+  run_step "copy-rules-postgres-to-$e" perf "rules-pg-to-$e" TestPerfCopy "${rules[@]}"
+  run_step "verify-rules-postgres-to-$e" perf "verify-rules-pg-to-$e" TestPerfVerify "${rules[@]}"
   if [ "$e" != postgres ]; then
     pgdb "from_$e" >/dev/null
     run_step "copy-$e-to-postgres" perf "$e-to-pg" TestPerfCopy "PERF_SRC_URL=$(url "$e" "$db")" \
@@ -163,6 +186,12 @@ for e in "${ENGINES[@]}"; do
     "PERF_DST_URL=$(url postgres "follow_$e")" "PERF_DST_NAME=postgres" "PERF_JOB=follow_$e" "PERF_SECONDS=$FOLLOW"
   stop_db "$e"
 done
+
+SCHEMAS=s1,s2,s3
+run_step seed-schemas perf seed-schemas TestPerfSeedSchemas "PERF_SEED_URL=$(url postgres postgres)" "PERF_SCHEMAS=$SCHEMAS"
+pgdb schemas_pg >/dev/null
+run_step copy-schemas-postgres-to-postgres perf schemas TestPerfSchemas "PERF_SRC_URL=$(url postgres postgres)" \
+  "PERF_DST_URL=$(url postgres schemas_pg)" "PERF_SCHEMAS=$SCHEMAS"
 
 for p in "$OUT"/*.cpu; do
   [ -e "$p" ] || continue

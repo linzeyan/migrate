@@ -72,6 +72,9 @@ type table struct {
 	// lacks are the source's new columns, added instead of refused. recopy
 	// is set by the store that added them: the rows copied before lack them.
 	grow, recopy bool
+	// created is set when this run created the target table, which then
+	// holds no row a page of the copy writes.
+	created bool
 	// indexes are the source's secondary indexes, with Options.Indexes.
 	indexes []index
 	// notes are what Progress reports about the table besides its rows,
@@ -314,7 +317,7 @@ func classifySQLServer(c *column, dataType string, length, prec, scale int64) er
 		c.kind = kindBool
 	case "tinyint", "smallint":
 		c.kind = kindInt16
-	case "int":
+	case "int", "integer":
 		c.kind = kindInt32
 	case "bigint":
 		c.kind = kindInt64

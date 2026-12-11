@@ -390,6 +390,9 @@ func sameValue(k kind, want, got any, tol time.Duration) bool {
 }
 
 func sameJSON(a, b string) bool {
+	if a == b {
+		return true
+	}
 	var x, y any
 	da, db := json.NewDecoder(strings.NewReader(a)), json.NewDecoder(strings.NewReader(b))
 	da.UseNumber()

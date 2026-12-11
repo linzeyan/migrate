@@ -431,6 +431,8 @@ func bulkResult(out []byte) (busy bool, err error) {
 	return busy, errors.New("_bulk: the cluster is too busy")
 }
 
+func (s *searchStore) addIndexes(context.Context, []*table) error { return nil }
+
 func (s *searchStore) pageSize(*table) int { return s.batch }
 
 // addRows adds an index action for each row of page.
@@ -533,6 +535,9 @@ func (s *searchStore) compare(ctx context.Context, t *table, page []any) ([]rowD
 		}
 		if doc, err = s.doc(doc[:0], t, page, row*per); err != nil {
 			return nil, err
+		}
+		if bytes.Equal(doc, src) {
+			continue
 		}
 		if what := docDiff(t, doc, src); what != "" {
 			diffs = append(diffs, rowDiff{row: row, what: what})
