@@ -40,8 +40,8 @@ func twoSchemas(t *testing.T, name string) (testdb.Target, []string) {
 	return first, names
 }
 
-// dropJobs removes, when the test ends, what the jobs of schemas added to
-// the source, such as PostgreSQL's replication slots.
+// dropJobs removes, when the test ends, what the job of schemas added to
+// the source, such as PostgreSQL's replication slot.
 func dropJobs(t *testing.T, src, dst testdb.Target, schemas []string) {
 	t.Cleanup(func() {
 		if code, _, stderr := runCLI(t, "sync", "drop", "--source", src.URL, "--target", dst.URL, "--schemas", strings.Join(schemas, ",")); code != 0 {
@@ -83,12 +83,12 @@ func TestSyncSeveralSchemas(t *testing.T) {
 				if got := notes(t, dst, s+"_orders"); !slices.Equal(got, []string{fmt.Sprintf("from %d", i)}) {
 					t.Fatalf("%s_orders holds %v", s, got)
 				}
-				if !strings.Contains(out, s+": orders: copied 1 rows\n") {
+				if !strings.Contains(out, s+".orders: copied 1 rows\n") {
 					t.Fatalf("output %q", out)
 				}
 			}
 			code, out, _ = runCLI(t, "sync", "status", "--target", dst.URL, "--schemas", strings.Join(schemas, ","))
-			if code != 0 || !strings.Contains(out, schemas[1]+": job default/"+schemas[1]+"\n") {
+			if code != 0 || !strings.HasPrefix(out, "job default\n") || !strings.Contains(out, "  "+schemas[1]+".orders  ") {
 				t.Fatalf("status: %d %q", code, out)
 			}
 		})
@@ -108,15 +108,33 @@ func TestSyncSeveralSchemas(t *testing.T) {
 			}
 		}
 	})
-	t.Run("sqlserver", func(t *testing.T) {
-		code, _, stderr := runCLI(t, "sync", "--source", "sqlserver://h/x", "--target", "sqlite://b.db", "--schemas", "a")
-		if code != 2 || !strings.Contains(stderr, "--schemas needs a PostgreSQL or MySQL source") {
+	t.Run("sqlserver_to_sqlserver", func(t *testing.T) {
+		src, dst := testdb.Open(t, "sqlserver"), testdb.Open(t, "sqlserver")
+		schemas := []string{"sales", "hr"}
+		for i, s := range schemas {
+			testdb.MustExec(t, src.DB, `CREATE SCHEMA `+s)
+			testdb.MustExec(t, src.DB, `CREATE TABLE `+s+`.orders (id int NOT NULL PRIMARY KEY, note varchar(20))`)
+			testdb.MustExec(t, src.DB, fmt.Sprintf(`INSERT INTO %s.orders VALUES (%d, 'from %d')`, s, i+1, i))
+		}
+		if code, _, stderr := runCLI(t, "sync", "--source", src.URL, "--target", dst.URL, "--schemas", strings.Join(schemas, ","), "--copy-only"); code != 0 {
+			t.Fatalf("%d %q", code, stderr)
+		}
+		for i, s := range schemas {
+			if got := notes(t, dst, s+".orders"); !slices.Equal(got, []string{fmt.Sprintf("from %d", i)}) {
+				t.Fatalf("%s.orders holds %v", s, got)
+			}
+		}
+	})
+	t.Run("sqlite", func(t *testing.T) {
+		src := testdb.Open(t, "sqlite")
+		code, _, stderr := runCLI(t, "sync", "--source", src.URL, "--target", "sqlite://"+t.TempDir()+"/b.db", "--schemas", "a")
+		if code != 1 || !strings.Contains(stderr, "SQLite has none") {
 			t.Fatalf("%d %q", code, stderr)
 		}
 	})
 }
 
-// Following several schemas runs a sync for each at the same time, until
+// Following several schemas is one job that follows them all until
 // cancelled.
 func TestFollowSeveralSchemasAtOnce(t *testing.T) {
 	clearEnv(t)
@@ -128,7 +146,7 @@ func TestFollowSeveralSchemasAtOnce(t *testing.T) {
 	g := globals{source: src.URL, target: dst.URL, schemas: strings.Join(schemas, ","), job: "default", batch: 100, names: "keep"}
 	done := make(chan error, 1)
 	var out bytes.Buffer
-	go func() { done <- runSchemas(ctx, g, nil, &out) }()
+	go func() { done <- runSync(ctx, g, nil, &out) }()
 	db, _, err := dburl.Open(dst.URL)
 	if err != nil {
 		t.Fatal(err)
@@ -156,7 +174,7 @@ func TestFollowSeveralSchemasAtOnce(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), schemas[1]+": stopped") {
+	if !strings.Contains(out.String(), schemas[1]+".orders: copied 1 rows\n") || !strings.Contains(out.String(), "\nstopped") {
 		t.Fatalf("output %q", out.String())
 	}
 }

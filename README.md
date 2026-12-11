@@ -314,11 +314,16 @@ Sync reads the source's current schema and writes to the target's. Pick
 another one in the URL: `?search_path=sales` on PostgreSQL, the database in
 the path on MySQL, and on SQL Server the login's default schema (`ALTER USER
 … WITH DEFAULT_SCHEMA = sales`). `--schemas sales,hr` syncs several schemas
-of a PostgreSQL or MySQL source at once, each as its own job `JOB/sales`,
-into the schema or database of the same name on a PostgreSQL or MySQL target
+of a PostgreSQL, MySQL or SQL Server source in one job, into the schema or
+database of the same name on a PostgreSQL, MySQL or SQL Server target
 (created when missing), or into tables named `sales_orders` on SQLite,
-Elasticsearch, OpenSearch and MongoDB; every line of output starts with the
-schema. A PostgreSQL source gets a slot for each schema.
+Elasticsearch, OpenSearch and MongoDB. Output, `status` and `verify` name
+tables `sales.orders`; `--tables`, `--exclude` and the rules below take
+`sales.orders` for one schema's table, or `orders` for the table of that name
+in every schema. A PostgreSQL source uses a single replication slot for all
+of them. Jobs that an earlier version ran as `JOB/sales`, one per schema, are
+not continued: `migrate sync drop --job default/sales` each of them, then
+sync again.
 
 `migrate sync status --target …` shows how far a job got:
 

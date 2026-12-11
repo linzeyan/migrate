@@ -14,7 +14,7 @@
 # rename, add, target-where, target-add, indexes), engine -> postgres copy,
 # and engine -> postgres following changes for FOLLOW_SECONDS (default 300)
 # while a writer changes rows. Last, the table split into three schemas is
-# copied the way --schemas does, all at once. Each SQL engine (and SQLite)
+# copied with --schemas, as one job. Each SQL engine (and SQLite)
 # also runs diff over a 300-table schema (diff/perf_test.go). ENGINES defaults to postgres mysql mariadb sqlserver sqlite
 # elasticsearch opensearch mongodb (the last three are targets only).
 #

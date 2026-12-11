@@ -183,38 +183,29 @@ func TestPerfCheck(t *testing.T) {
 }
 
 // TestPerfSchemas copies the wide tables of PERF_SCHEMAS (comma-separated
-// PostgreSQL schemas) at the same time, as --schemas does.
+// PostgreSQL schemas) in one job, as --schemas does.
 func TestPerfSchemas(t *testing.T) {
 	schemas := strings.Split(perfEnv(t, "PERF_SCHEMAS"), ",")
-	srcURL, dstURL := perfEnv(t, "PERF_SRC_URL"), perfEnv(t, "PERF_DST_URL")
-	var total atomic.Int64
-	stop := heapSampler()
-	start := time.Now()
-	errs := make(chan error, len(schemas))
+	src, srcD := perfOpen(t, perfEnv(t, "PERF_SRC_URL"))
+	dst, dstD := perfOpen(t, perfEnv(t, "PERF_DST_URL"))
 	for _, s := range schemas {
-		go func() {
-			su := srcURL + "&search_path=" + s
-			du := dstURL + "&search_path=" + s
-			src, srcD := perfOpen(t, su)
-			dst, dstD := perfOpen(t, du)
-			if _, err := dst.Exec("CREATE SCHEMA IF NOT EXISTS " + s); err != nil {
-				errs <- err
-				return
-			}
-			var last int64
-			errs <- Copy(context.Background(), Options{Source: src, SourceDialect: srcD, Target: dst, TargetDialect: dstD,
-				Tables: []string{"wide"}, Job: "schemas/" + s, Progress: func(p Progress) {
-					if p.Note == "" {
-						total.Add(p.Rows - last)
-						last = p.Rows
-					}
-				}})
-		}()
-	}
-	for range schemas {
-		if err := <-errs; err != nil {
+		if _, err := dst.Exec("CREATE SCHEMA IF NOT EXISTS " + s); err != nil {
 			t.Fatal(err)
 		}
+	}
+	var total atomic.Int64
+	last := map[string]int64{}
+	stop := heapSampler()
+	start := time.Now()
+	err := Copy(context.Background(), Options{Source: src, SourceDialect: srcD, Target: dst, TargetDialect: dstD,
+		Schemas: schemas, Tables: []string{"wide"}, Job: "schemas", Progress: func(p Progress) {
+			if p.Note == "" {
+				total.Add(p.Rows - last[p.Table])
+				last[p.Table] = p.Rows
+			}
+		}})
+	if err != nil {
+		t.Fatal(err)
 	}
 	d := time.Since(start)
 	peak := stop()

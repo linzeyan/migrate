@@ -93,12 +93,14 @@ Commands:
                     --tables a,b    default every table with a primary key;
                                     patterns such as 'order_*' work too
                     --exclude a,b   leave out these tables or patterns
-                    --schemas a,b   sync each of these schemas of a PostgreSQL
-                                    or MySQL source, as job JOB/SCHEMA, into
-                                    the schema or database of the same name
+                    --schemas a,b   sync these schemas of a PostgreSQL, MySQL or
+                                    SQL Server source in one job, into the
+                                    schema or database of the same name
                                     (created when missing), or on SQLite and
                                     document stores into tables named
-                                    SCHEMA_TABLE
+                                    SCHEMA_TABLE; name tables SCHEMA.TABLE in
+                                    --tables and the rules, or TABLE for
+                                    every schema's table of that name
                     --job NAME      checkpoint name; default "default"
                     --batch N       rows per page; default 1000
                     --type T.C=TYPE give column C of table T this target type,
@@ -207,7 +209,6 @@ type globals struct {
 	source, target, job  string
 	tables, names        string
 	exclude, schemas     string
-	prefix               string
 	batch                int
 	once, copyOnly       bool
 	indexes              bool
@@ -741,13 +742,6 @@ func version() string {
 }
 
 func runSync(ctx context.Context, g globals, rest []string, stdout io.Writer) error {
-	if g.schemas != "" {
-		return runSchemas(ctx, g, rest, stdout)
-	}
-	return runSyncJob(ctx, g, rest, stdout)
-}
-
-func runSyncJob(ctx context.Context, g globals, rest []string, stdout io.Writer) error {
 	sub := ""
 	if len(rest) > 0 {
 		sub = rest[0]
@@ -810,11 +804,17 @@ func runSyncJob(ctx context.Context, g globals, rest []string, stdout io.Writer)
 		return fmt.Errorf("source: %w", err)
 	}
 	defer src.Close()
+	schemas := splitList(g.schemas)
+	if sub == "" && len(schemas) > 0 && srcDialect.Family() != "sqlite" {
+		if err := createSchemas(ctx, g.target, schemas); err != nil {
+			return err
+		}
+	}
 	opts := datasync.Options{
 		Source: src, SourceDialect: srcDialect, SourceURL: g.source,
 		Target: target.Target, TargetDialect: target.TargetDialect, TargetURL: target.TargetURL,
-		Tables: splitList(g.tables), Exclude: splitList(g.exclude), Job: g.job, Batch: g.batch, Names: names, Types: g.types, Once: g.once,
-		Rename: g.rename, Prefix: g.prefix, Columns: g.columns, Where: g.where, Add: g.add,
+		Tables: splitList(g.tables), Exclude: splitList(g.exclude), Schemas: schemas, Job: g.job, Batch: g.batch, Names: names, Types: g.types, Once: g.once,
+		Rename: g.rename, Columns: g.columns, Where: g.where, Add: g.add,
 		TargetWhere: g.targetWhere, TargetAdd: g.targetAdd, OnDelete: g.onDel, Indexes: g.indexes,
 		Progress: func(p datasync.Progress) {
 			switch {
