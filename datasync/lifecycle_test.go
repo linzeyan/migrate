@@ -301,6 +301,14 @@ func TestCheckSyncChangesNothing(t *testing.T) {
 		if err := Sync(context.Background(), opts); err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() {
+			if err := Drop(context.Background(), opts); err != nil {
+				t.Errorf("drop after the capture was lost: %v", err)
+			}
+			if l := leftovers(t, src); len(l) != 0 {
+				t.Errorf("drop after the capture was lost left on the source: %v", l)
+			}
+		})
 		if err := CheckSync(context.Background(), opts); err != nil {
 			t.Fatalf("check after a sync: %v", err)
 		}
