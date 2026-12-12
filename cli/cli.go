@@ -620,9 +620,6 @@ func runDiff(ctx context.Context, opts Options, g globals, name string, stdout i
 	if err != nil {
 		return err
 	}
-	for _, w := range plan.Warnings {
-		fmt.Fprintln(stdout, "warning: "+w)
-	}
 	if plan.Empty() {
 		fmt.Fprintln(stdout, "tables are up to date; no migration written")
 		return nil

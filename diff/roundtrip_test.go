@@ -185,6 +185,63 @@ CREATE TRIGGER t_log AFTER INSERT ON t BEGIN INSERT INTO audit VALUES (NEW.id); 
 		},
 	},
 	{
+		name: "domains, types, sequences, events and synonyms",
+		seed: `INSERT INTO t (id) VALUES (1)`,
+		families: map[string][2]string{
+			"postgres": {`CREATE DOMAIN positive AS INT CHECK (VALUE > 0);
+CREATE DOMAIN old_code AS TEXT;
+CREATE TYPE pair AS (a INT, b TEXT);
+CREATE TYPE old_pair AS (x INT);
+CREATE TYPE span AS RANGE (subtype = int4);
+CREATE TYPE old_span AS RANGE (subtype = float8);
+CREATE SEQUENCE invoice_no AS INT START WITH 100;
+CREATE SEQUENCE old_no;
+CREATE TABLE t (id INT PRIMARY KEY, n positive DEFAULT 5, p pair, s span DEFAULT '[1,3)', inv INT DEFAULT nextval('invoice_no'), oc old_code, op old_pair);
+CREATE FUNCTION first_of(x pair) RETURNS INT LANGUAGE SQL AS $$ SELECT x.a $$;
+CREATE VIEW firsts AS SELECT id, (p).a AS a, n FROM t;`,
+				`CREATE DOMAIN positive AS BIGINT CHECK (VALUE > 1);
+CREATE DOMAIN code AS VARCHAR(10) NOT NULL DEFAULT 'x';
+CREATE TYPE pair AS (a INT, b TEXT, c BOOLEAN);
+CREATE TYPE point3 AS (x INT, y INT, z positive);
+CREATE TYPE span AS RANGE (subtype = int8);
+CREATE TYPE days AS RANGE (subtype = date);
+CREATE SEQUENCE invoice_no AS BIGINT START WITH 100 INCREMENT BY 5 MAXVALUE 1000000 CYCLE;
+CREATE SEQUENCE ticket_no START WITH 7;
+CREATE TABLE t (id INT PRIMARY KEY, n positive DEFAULT 5, p pair, s span DEFAULT '[1,3)', inv INT DEFAULT nextval('invoice_no'), c code, d days, tk INT DEFAULT nextval('ticket_no'));
+CREATE FUNCTION first_of(x pair) RETURNS INT LANGUAGE SQL AS $$ SELECT x.a $$;
+CREATE VIEW firsts AS SELECT id, (p).a AS a, n FROM t;`},
+			"cockroachdb": {`CREATE TYPE pair AS (a INT, b STRING);
+CREATE TYPE old_pair AS (x INT);
+CREATE SEQUENCE invoice_no AS INT4 START WITH 100;
+CREATE SEQUENCE old_no;
+CREATE TABLE t (id INT PRIMARY KEY, p pair, inv INT DEFAULT nextval('invoice_no'), op old_pair);`,
+				`CREATE TYPE pair AS (a INT, b STRING, c BOOL);
+CREATE TYPE point3 AS (x INT, y INT, z INT);
+CREATE SEQUENCE invoice_no AS INT8 START WITH 100 INCREMENT BY 5 MAXVALUE 1000000;
+CREATE SEQUENCE ticket_no START WITH 7;
+CREATE TABLE t (id INT PRIMARY KEY, p pair, inv INT DEFAULT nextval('invoice_no'), q point3);`},
+			"mysql": {`CREATE TABLE t (id INT PRIMARY KEY);
+CREATE EVENT prune ON SCHEDULE EVERY 1 DAY DO DELETE FROM t WHERE id < 0;
+CREATE EVENT old_prune ON SCHEDULE EVERY 1 HOUR DO DELETE FROM t WHERE id < 0;`,
+				`CREATE TABLE t (id INT PRIMARY KEY);
+CREATE EVENT prune ON SCHEDULE EVERY 2 DAY DO DELETE FROM t WHERE id < 0;
+CREATE EVENT later ON SCHEDULE EVERY 1 HOUR STARTS '2030-01-01 00:00:00' DO DELETE FROM t WHERE id < -1;`},
+			"tidb": {"", ""},
+			"sqlserver": {`CREATE SEQUENCE invoice_no AS INT START WITH 100;
+CREATE SEQUENCE old_no AS INT;
+CREATE SEQUENCE widened AS INT START WITH 1;
+CREATE TABLE t (id INT PRIMARY KEY, inv INT DEFAULT NEXT VALUE FOR invoice_no);
+CREATE SYNONYM people FOR t;
+CREATE SYNONYM old_people FOR t;`,
+				`CREATE SEQUENCE invoice_no AS INT START WITH 100 INCREMENT BY 5 MAXVALUE 1000000 CYCLE;
+CREATE SEQUENCE ticket_no AS BIGINT START WITH 7;
+CREATE SEQUENCE widened AS BIGINT START WITH 1;
+CREATE TABLE t (id INT PRIMARY KEY, inv INT DEFAULT NEXT VALUE FOR invoice_no, tk BIGINT DEFAULT NEXT VALUE FOR ticket_no);
+CREATE SYNONYM people FOR dbo.t;
+CREATE SYNONYM staff FOR t;`},
+		},
+	},
+	{
 		name: "unnamed constraints and primary key",
 		from: `CREATE TABLE p (id INT PRIMARY KEY);
 CREATE TABLE c (id INT NOT NULL PRIMARY KEY, k INT NOT NULL, p_id INT, n INT DEFAULT 1 CHECK (n > 0), u INT UNIQUE, FOREIGN KEY (p_id) REFERENCES p (id));`,

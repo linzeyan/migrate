@@ -110,33 +110,3 @@ CREATE UNIQUE INDEX books_author_title ON books (author_id, title);
 		}
 	})
 }
-
-func TestObjectsDiffCannotWriteAreCalledOut(t *testing.T) {
-	objects := map[string][2]string{
-		"postgres":    {"CREATE SEQUENCE invoice_no", "sequence invoice_no"},
-		"cockroachdb": {"CREATE SEQUENCE invoice_no", "sequence invoice_no"},
-		"mysql":       {"CREATE EVENT cleanup ON SCHEDULE EVERY 1 DAY DO DELETE FROM users", "event cleanup"},
-		"mariadb":     {"CREATE EVENT cleanup ON SCHEDULE EVERY 1 DAY DO DELETE FROM users", "event cleanup"},
-		"sqlserver":   {"CREATE SEQUENCE invoice_no", "sequence invoice_no"},
-	}
-	testdb.Each(t, func(t *testing.T, tg testdb.Target) {
-		obj, ok := objects[tg.Name]
-		if !ok {
-			t.Skip(tg.Name + " has no object diff leaves out")
-		}
-		fsys := fstest.MapFS{"1_users.sql": {Data: []byte(base)}}
-		batch := "\n"
-		if tg.Dialect == migrate.SQLServer {
-			batch = "\nGO\n"
-		}
-		plan, err := diff.Generate(context.Background(),
-			diff.Options{Dialect: tg.Dialect, Dev: tg.DB, Migrations: migrations(t, tg, fsys).Migrations()},
-			diff.FromSQL("CREATE TABLE users (id INT PRIMARY KEY);"+batch+obj[0]+";\n"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(plan.Warnings) != 1 || !strings.Contains(plan.Warnings[0], obj[1]) {
-			t.Fatalf("an object diff cannot write must be called out, not silently ignored: %q", plan.Warnings)
-		}
-	})
-}

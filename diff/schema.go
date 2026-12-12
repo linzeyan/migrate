@@ -10,6 +10,7 @@ type schemaModel struct {
 	tables  map[string]*table
 	enums   map[string][]string
 	objects []*object
+	types   []*object
 }
 
 type table struct {

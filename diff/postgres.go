@@ -56,6 +56,7 @@ ORDER BY c.relname, a.attnum`, []any{schema}, func(r *sql.Rows) error {
 		c.null = !notNull
 		c.def = strings.ReplaceAll(c.def, "::"+pgQuote(schema)+".", "::")
 		c.def = strings.ReplaceAll(c.def, "::"+schema+".", "::")
+		c.def = strings.ReplaceAll(c.def, "nextval('"+schema+".", "nextval('")
 		switch {
 		case generated == "s":
 			c.extra, c.def = "GENERATED ALWAYS AS ("+c.def+") STORED", ""
@@ -317,6 +318,16 @@ func (d pgDDL) types(from, to *schemaModel) (before, after []string, transaction
 		}
 		before = append(before, d.recreateEnum(name, from, to)...)
 	}
+	typesBefore, typesAfter := planTypes(from.types, to.types, func(o, n *object) ([]string, string) {
+		keyword := "TYPE "
+		if o.kind == "domain" {
+			keyword = "DOMAIN "
+		}
+		stmts, drop := d.recreateType(keyword, n.name, n.create, from, to)
+		return append(slices.Clone(o.retire), stmts...), drop
+	})
+	before = append(before, typesBefore...)
+	after = append(after, typesAfter...)
 	for _, name := range sortedKeys(from.enums) {
 		if _, ok := to.enums[name]; !ok {
 			after = append(after, "DROP TYPE "+name)
@@ -361,11 +372,13 @@ func (d pgDDL) recreateEnum(name string, from, to *schemaModel) []string {
 	for i, l := range labels {
 		quoted[i] = pgString(l)
 	}
+	out, drop := d.recreateType("TYPE ", name, "CREATE TYPE "+name+" AS ENUM ("+strings.Join(quoted, ", ")+")", from, to)
+	return append(out, drop)
+}
+
+func (d pgDDL) recreateType(keyword, name, create string, from, to *schemaModel) ([]string, string) {
 	retired := pgQuote(strings.Trim(name, `"`) + "_retired")
-	out := []string{
-		"ALTER TYPE " + name + " RENAME TO " + retired,
-		"CREATE TYPE " + name + " AS ENUM (" + strings.Join(quoted, ", ") + ")",
-	}
+	out := []string{"ALTER " + keyword + name + " RENAME TO " + retired, create}
 	for _, tn := range sortedKeys(from.tables) {
 		if to.tables[tn] == nil {
 			continue
@@ -387,5 +400,5 @@ func (d pgDDL) recreateEnum(name string, from, to *schemaModel) []string {
 			}
 		}
 	}
-	return append(out, "DROP TYPE "+retired)
+	return out, "DROP " + keyword + retired
 }

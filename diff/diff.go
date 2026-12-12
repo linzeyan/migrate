@@ -55,7 +55,7 @@ type Options struct {
 
 // Target supplies the desired schema.
 type Target interface {
-	inspect(ctx context.Context, e *engine) (*snapshot, error)
+	inspect(ctx context.Context, e *engine) (*schemaModel, error)
 }
 
 // FromSQL is a desired schema written as plain SQL (CREATE TABLE …),
@@ -72,17 +72,11 @@ type Plan struct {
 	// NoTransaction is set when the statements cannot run inside a
 	// transaction: SQLite table rebuilds turn foreign keys off around them.
 	NoTransaction bool
-	// Warnings name objects diff cannot compare (PostgreSQL domains,
-	// composite and range types and standalone sequences, MySQL events, SQL
-	// Server sequences and synonyms) that exist on only one side. Their
-	// changes are not in Up or Down; write them by hand. Objects present on
-	// both sides are not compared at all.
-	Warnings []string
 
 	batches bool
 }
 
-// Empty reports whether the schemas already match. Check Warnings too.
+// Empty reports whether the schemas already match.
 func (p *Plan) Empty() bool { return len(p.Up) == 0 }
 
 // Generate compares the schema the migrations produce with target.
@@ -107,70 +101,13 @@ func Generate(ctx context.Context, opts Options, target Target) (*Plan, error) {
 	if err != nil {
 		return nil, fmt.Errorf("desired schema: %w", err)
 	}
-	warnings := onlyOnOneSide(current.others, desired.others)
 
-	up, upTx := e.plan(current.schema, desired.schema)
+	up, upTx := e.plan(current, desired)
 	if len(up) == 0 {
-		return &Plan{Warnings: warnings}, nil
+		return &Plan{}, nil
 	}
-	down, downTx := e.plan(desired.schema, current.schema)
-	return &Plan{Up: up, Down: down, NoTransaction: !upTx || !downTx, Warnings: warnings, batches: e.family == "sqlserver"}, nil
-}
-
-type snapshot struct {
-	schema *schemaModel
-	others []string
-}
-
-func onlyOnOneSide(current, desired []string) []string {
-	var out []string
-	for _, o := range desired {
-		if !slices.Contains(current, o) {
-			out = append(out, o+" is in the desired schema only; diff cannot create it, add it by hand")
-		}
-	}
-	for _, o := range current {
-		if !slices.Contains(desired, o) {
-			out = append(out, o+" is not in the desired schema; diff cannot drop it, do it by hand")
-		}
-	}
-	return out
-}
-
-func (e *engine) others(ctx context.Context, conn *sql.Conn, name string) ([]string, error) {
-	var q string
-	switch e.family {
-	case "postgres":
-		q = `SELECT CASE t.typtype WHEN 'd' THEN 'domain ' WHEN 'r' THEN 'range type ' ELSE 'composite type ' END || t.typname
-FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace LEFT JOIN pg_class c ON c.oid = t.typrelid
-WHERE n.nspname = $1 AND (t.typtype IN ('d', 'r') OR (t.typtype = 'c' AND c.relkind = 'c'))
-UNION ALL
-SELECT 'sequence ' || c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-WHERE n.nspname = $1 AND c.relkind = 'S'
-AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype IN ('a', 'i'))`
-	case "mysql":
-		q = `SELECT CONCAT('event ', event_name) FROM information_schema.events WHERE event_schema = ?`
-	case "sqlserver":
-		q = `SELECT CASE o.type WHEN 'SO' THEN 'sequence ' ELSE 'synonym ' END + o.name
-FROM sys.objects o WHERE o.schema_id = SCHEMA_ID(@p1) AND o.type IN ('SO', 'SN')`
-	default:
-		return nil, nil
-	}
-	rows, err := conn.QueryContext(ctx, q, name)
-	if err != nil {
-		return nil, fmt.Errorf("list objects diff does not compare: %w", err)
-	}
-	defer rows.Close()
-	var out []string
-	for rows.Next() {
-		var s string
-		if err := rows.Scan(&s); err != nil {
-			return nil, err
-		}
-		out = append(out, s)
-	}
-	slices.Sort(out)
-	return out, rows.Err()
+	down, downTx := e.plan(desired, current)
+	return &Plan{Up: up, Down: down, NoTransaction: !upTx || !downTx, batches: e.family == "sqlserver"}, nil
 }
 
 // File renders a plan as a migration file.
@@ -200,7 +137,7 @@ func (p *Plan) File() string {
 
 type sqlTarget string
 
-func (t sqlTarget) inspect(ctx context.Context, e *engine) (*snapshot, error) {
+func (t sqlTarget) inspect(ctx context.Context, e *engine) (*schemaModel, error) {
 	m, err := migrate.Parse("-- +migrate Up\n"+string(t), e.dialect)
 	if err != nil {
 		return nil, err
@@ -212,7 +149,7 @@ func (t sqlTarget) inspect(ctx context.Context, e *engine) (*snapshot, error) {
 
 type dbTarget struct{ db *sql.DB }
 
-func (t dbTarget) inspect(ctx context.Context, e *engine) (*snapshot, error) {
+func (t dbTarget) inspect(ctx context.Context, e *engine) (*schemaModel, error) {
 	conn, err := t.db.Conn(ctx)
 	if err != nil {
 		return nil, err
@@ -281,7 +218,7 @@ func newEngine(opts Options) (*engine, error) {
 	return e, nil
 }
 
-func (e *engine) inspectSchema(ctx context.Context, conn *sql.Conn, name string) (*snapshot, error) {
+func (e *engine) inspectSchema(ctx context.Context, conn *sql.Conn, name string) (*schemaModel, error) {
 	var s *schemaModel
 	var err error
 	switch e.family {
@@ -304,14 +241,13 @@ func (e *engine) inspectSchema(ctx context.Context, conn *sql.Conn, name string)
 	if s.objects, err = e.inspectObjects(ctx, conn, name); err != nil {
 		return nil, err
 	}
-	others, err := e.others(ctx, conn, name)
-	if err != nil {
+	if s.types, err = e.inspectTypes(ctx, conn, name); err != nil {
 		return nil, err
 	}
-	return &snapshot{schema: s, others: others}, nil
+	return s, nil
 }
 
-func (e *engine) scratch(ctx context.Context, fill func(context.Context, *sql.Conn) error) (*snapshot, error) {
+func (e *engine) scratch(ctx context.Context, fill func(context.Context, *sql.Conn) error) (*schemaModel, error) {
 	if e.family == "sqlite" {
 		return e.scratchSQLite(ctx, fill)
 	}
@@ -352,7 +288,7 @@ func (e *engine) scratch(ctx context.Context, fill func(context.Context, *sql.Co
 	return e.inspectSchema(ctx, conn, name)
 }
 
-func (e *engine) scratchSQLite(ctx context.Context, fill func(context.Context, *sql.Conn) error) (*snapshot, error) {
+func (e *engine) scratchSQLite(ctx context.Context, fill func(context.Context, *sql.Conn) error) (*schemaModel, error) {
 	db, err := sql.Open("sqlite", ":memory:")
 	if err != nil {
 		return nil, err
@@ -382,6 +318,7 @@ func (e *engine) plan(from, to *schemaModel) ([]string, bool) {
 	default:
 		stmts, transactional = planSQLite(from, to)
 	}
-	drops, creates := planObjects(from.objects, to.objects, changedTables(from, to, e.family == "sqlite"))
+	retyped := retypedNames(from.types, to.types)
+	drops, creates := planObjects(from.objects, to.objects, changedTables(from, to, e.family == "sqlite", retyped), retyped)
 	return slices.Concat(drops, stmts, creates), transactional
 }

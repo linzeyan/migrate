@@ -20,6 +20,13 @@ func msQuoteAll(names []string) string {
 	return strings.Join(q, ", ")
 }
 
+func (msDDL) types(from, to *schemaModel) (before, after []string, transactional bool) {
+	before, after = planTypes(from.types, to.types, func(o, n *object) ([]string, string) {
+		return []string{o.drop, n.create}, ""
+	})
+	return before, after, true
+}
+
 func msString(s string) string { return "N'" + strings.ReplaceAll(s, "'", "''") + "'" }
 
 const (

@@ -240,8 +240,10 @@ before you commit it: a diff knows structure, not intent — a renamed column
 shows up as drop and add.
 
 Tables, columns, collations, indexes, keys, checks, views, functions,
-procedures and triggers are compared, and enum types on PostgreSQL and
-CockroachDB. Views and triggers that use a table being changed are dropped
+procedures and triggers are compared, and also enum and composite types and
+standalone sequences on PostgreSQL and CockroachDB, domains and range types
+on PostgreSQL, events on MySQL and MariaDB, and sequences and synonyms on
+SQL Server. Views and triggers that use a table being changed are dropped
 before the change and created again after it. On SQLite any table change
 other than an index is a rebuild (create a copy from the desired `CREATE
 TABLE`, copy the rows, swap), run with foreign keys off and outside a
@@ -254,9 +256,13 @@ the file has a `GO` after each statement. Constraints SQL Server named for
 you (`PK__users__3213E83F…`) are named differently in every database, so the
 file looks them up by what they cover instead of naming them.
 
-PostgreSQL domains, composite and range types and standalone sequences, MySQL
-events, and SQL Server sequences and synonyms are not compared; one that
-exists on one side only is printed as a warning for you to write by hand.
+Types and sequences are created before the tables that use them and dropped
+after. A changed domain or type is created again under its name and the
+columns that use it are converted through text; views and functions that use
+it are dropped and created again around that. A changed sequence is altered
+in place and keeps its current value, except on SQL Server when its type or
+start changes, which drops and creates it. An event with no `STARTS` starts
+when it is created, so its start time is not compared.
 
 ## Sync tables to another database
 
