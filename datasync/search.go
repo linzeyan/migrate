@@ -433,6 +433,8 @@ func bulkResult(out []byte) (busy bool, err error) {
 
 func (s *searchStore) addIndexes(context.Context, []*table) error { return nil }
 
+func (s *searchStore) fork(context.Context) (store, error) { return nil, nil }
+
 func (s *searchStore) pageSize(*table) int { return s.batch }
 
 // addRows adds an index action for each row of page.

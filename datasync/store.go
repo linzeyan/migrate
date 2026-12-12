@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+
+	"github.com/linzeyan/migrate"
 )
 
 // store is where a job writes: a SQL database, or a document store with no
@@ -29,6 +31,10 @@ type store interface {
 	// addIndexes creates the indexes of tables the target does not hold
 	// yet, after the copy, so that rows go in without updating them.
 	addIndexes(ctx context.Context, tables []*table) error
+	// fork is another store writing to the same target over its own
+	// connection, set up as this one is after createTables, to copy tables
+	// at the same time; nil when the target is better written by one.
+	fork(ctx context.Context) (store, error)
 	// pageSize is how many rows of t one page holds.
 	pageSize(t *table) int
 	// writePage writes a page of t's canonical rows and t's checkpoint st.
@@ -57,12 +63,14 @@ func openStore(ctx context.Context, opts Options) (store, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &sqlStore{dst: dst, job: opts.Job, writers: map[*table]*writer{}}, nil
+	return &sqlStore{dst: dst, db: opts.Target, dialect: opts.TargetDialect, job: opts.Job, writers: map[*table]*writer{}}, nil
 }
 
 // sqlStore writes to a SQL database, each call in one transaction.
 type sqlStore struct {
 	dst     *endpoint
+	db      *sql.DB
+	dialect migrate.Dialect
 	src     string
 	job     string
 	batch   int
@@ -232,6 +240,21 @@ func (s *sqlStore) writeChanges(ctx context.Context, work []tableChanges, pos st
 }
 
 func (s *sqlStore) close() error { return s.dst.conn.Close() }
+
+// fork shares s's writers, which a table's copy alone uses. SQLite takes
+// one writer at a time.
+func (s *sqlStore) fork(ctx context.Context) (store, error) {
+	if s.dst.family == "sqlite" {
+		return nil, nil
+	}
+	dst, err := open(ctx, s.db, s.dialect)
+	if err != nil {
+		return nil, err
+	}
+	c := *s
+	c.dst = dst
+	return &c, nil
+}
 
 // encodedKey is how a checkpoint records the last key of a page: nil
 // before the first page.

@@ -32,6 +32,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/linzeyan/migrate"
@@ -403,17 +404,8 @@ func runOnce(ctx context.Context, opts Options, following bool) error {
 		}
 	}
 	note()
-	for _, t := range tables {
-		st := states[t.id()]
-		if st.done {
-			if opts.Progress != nil {
-				opts.Progress(Progress{Table: t.id(), Rows: st.rows, Done: true, Skipped: true})
-			}
-			continue
-		}
-		if err := copyTable(ctx, src, dst, t, opts, st); err != nil {
-			return fmt.Errorf("copy %s: %w", t.id(), err)
-		}
+	if err := copyTables(ctx, src, dst, tables, opts, states); err != nil {
+		return err
 	}
 	if err := dst.addIndexes(ctx, tables); err != nil {
 		return err
@@ -423,6 +415,90 @@ func runOnce(ctx context.Context, opts Options, following bool) error {
 		return nil
 	}
 	return follow(ctx, src, dst, f, opts, changes)
+}
+
+// copyTables copies the tables not done yet. The tables of each schema of
+// Options.Schemas are copied at the same time as the other schemas', each
+// over its own connections, when the target can take that.
+func copyTables(ctx context.Context, src *endpoint, dst store, tables []*table, opts Options, states map[string]state) error {
+	copyAll := func(ctx context.Context, src *endpoint, dst store, tables []*table) error {
+		for _, t := range tables {
+			st := states[t.id()]
+			if st.done {
+				if opts.Progress != nil {
+					opts.Progress(Progress{Table: t.id(), Rows: st.rows, Done: true, Skipped: true})
+				}
+				continue
+			}
+			if err := copyTable(ctx, src, dst, t, opts, st); err != nil {
+				return fmt.Errorf("copy %s: %w", t.id(), err)
+			}
+		}
+		return nil
+	}
+	var groups [][]*table
+	for _, t := range tables {
+		if i := slices.IndexFunc(groups, func(g []*table) bool { return g[0].schema == t.schema }); i >= 0 {
+			groups[i] = append(groups[i], t)
+		} else {
+			groups = append(groups, []*table{t})
+		}
+	}
+	if len(groups) < 2 {
+		return copyAll(ctx, src, dst, tables)
+	}
+	if probe, err := dst.fork(ctx); err != nil || probe == nil {
+		if err != nil {
+			return fmt.Errorf("target: %w", err)
+		}
+		return copyAll(ctx, src, dst, tables)
+	} else if err := probe.close(); err != nil {
+		return fmt.Errorf("target: %w", err)
+	}
+	if opts.Progress != nil {
+		var mu sync.Mutex
+		progress := opts.Progress
+		opts.Progress = func(p Progress) {
+			mu.Lock()
+			defer mu.Unlock()
+			progress(p)
+		}
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	errs := make([]error, len(groups))
+	var wg sync.WaitGroup
+	for i, g := range groups {
+		wg.Go(func() {
+			defer func() {
+				if errs[i] != nil {
+					cancel()
+				}
+			}()
+			if i == 0 {
+				errs[i] = copyAll(ctx, src, dst, g)
+				return
+			}
+			s, err := open(ctx, opts.Source, opts.SourceDialect)
+			if err != nil {
+				errs[i] = fmt.Errorf("source: %w", err)
+				return
+			}
+			defer s.conn.Close()
+			d, err := dst.fork(ctx)
+			if err != nil {
+				errs[i] = fmt.Errorf("target: %w", err)
+				return
+			}
+			defer func() { _ = d.close() }()
+			errs[i] = copyAll(ctx, s, d, g)
+		})
+	}
+	wg.Wait()
+	if failed := slices.DeleteFunc(slices.Clone(errs), func(err error) bool { return err == nil || errors.Is(err, context.Canceled) }); len(failed) > 0 {
+		return errors.Join(failed...)
+	}
+	return errors.Join(errs...)
 }
 
 func selectTables(all []*table, names, exclude []string, srcFamily string) ([]*table, error) {

@@ -201,6 +201,8 @@ func (s *mongoStore) addIndexes(ctx context.Context, tables []*table) error {
 	return nil
 }
 
+func (s *mongoStore) fork(context.Context) (store, error) { return nil, nil }
+
 func (s *mongoStore) pageSize(*table) int { return s.batch }
 
 // value is column c's canonical value v as MongoDB keeps it.
