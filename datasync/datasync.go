@@ -257,6 +257,9 @@ func family(d migrate.Dialect) (string, error) {
 type endpoint struct {
 	conn   *sql.Conn
 	family string
+	// cockroach is set for CockroachDB, which has no temporary tables by
+	// default.
+	cockroach bool
 }
 
 func open(ctx context.Context, db *sql.DB, d migrate.Dialect) (*endpoint, error) {
@@ -274,7 +277,7 @@ func open(ctx context.Context, db *sql.DB, d migrate.Dialect) (*endpoint, error)
 			return nil, err
 		}
 	}
-	return &endpoint{conn: conn, family: f}, nil
+	return &endpoint{conn: conn, family: f, cockroach: d.Name() == "cockroachdb"}, nil
 }
 
 // Check runs every check Copy runs before it writes — the tables, the
@@ -1103,6 +1106,8 @@ type writer struct {
 	full  string
 	// msMerge is the MERGE msBulkUpsert runs, built on first use.
 	msMerge string
+	// pgMerge is the INSERT pgBulkUpsert runs, built on first use.
+	pgMerge string
 }
 
 func newWriter(dst *endpoint, srcFamily string, t *table, specs []*column, batch int) (*writer, error) {
@@ -1144,9 +1149,10 @@ func (w *writer) value(i int, v any) (any, error) {
 	return b, nil
 }
 
-// upsert writes page, canonical values row after row. fresh says the
-// target holds none of them yet, so Options.TargetWhere has no row to test.
-func (w *writer) upsert(ctx context.Context, tx *sql.Tx, page []any, fresh bool) error {
+// upsert writes page, canonical values row after row, in tx on conn.
+// fresh says the target holds none of them yet, so Options.TargetWhere has
+// no row to test.
+func (w *writer) upsert(ctx context.Context, conn *sql.Conn, tx *sql.Tx, page []any, fresh bool) error {
 	per := len(w.t.cols)
 	for len(page) > 0 {
 		n := min(len(page)/per, w.limit)
@@ -1174,11 +1180,17 @@ func (w *writer) upsert(ctx context.Context, tx *sql.Tx, page []any, fresh bool)
 				return err
 			}
 		}
-		if w.dst.family == "sqlserver" && n >= msBulkRows {
-			if err := w.msBulkUpsert(ctx, tx, args); err != nil {
-				return err
-			}
-		} else {
+		bulk := errNoBulk
+		switch {
+		case w.dst.family == "sqlserver" && n >= msBulkRows:
+			bulk = w.msBulkUpsert(ctx, tx, args)
+		case w.dst.family == "postgres" && !w.dst.cockroach && n >= pgBulkRows:
+			bulk = w.pgBulkUpsert(ctx, conn, tx, args)
+		}
+		if bulk != nil && bulk != errNoBulk {
+			return bulk
+		}
+		if bulk == errNoBulk {
 			stmt := w.full
 			if n < w.limit {
 				stmt = upsertSQL(w.dst.family, w.t, n, w.types)

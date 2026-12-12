@@ -22,7 +22,7 @@ import (
 //	cockroachdb://user:pass@host:26257/db                (also cockroach://, crdb://)
 //	mysql://user:pass@host:3306/db                      (also mariadb://; parseTime is forced on)
 //	tidb://user:pass@host:4000/db
-//	sqlserver://user:pass@host:1433?database=db         (also mssql://)
+//	sqlserver://user:pass@host:1433?database=db         (also mssql://; packet size defaults to 32767)
 //	sqlite:///absolute/path.db, sqlite://relative.db    (busy_timeout defaults to 10s)
 func Open(url string) (*sql.DB, migrate.Dialect, error) {
 	d, err := Dialect(url)
@@ -42,7 +42,7 @@ func Open(url string) (*sql.DB, migrate.Dialect, error) {
 		db, err := sql.Open("mysql", dsn)
 		return db, d, err
 	case "sqlserver":
-		db, err := sql.Open("sqlserver", "sqlserver:"+rest)
+		db, err := sql.Open("sqlserver", sqlServerDSN(rest))
 		return db, d, err
 	}
 	path := strings.TrimPrefix(rest, "//")
@@ -58,6 +58,20 @@ func Open(url string) (*sql.DB, migrate.Dialect, error) {
 	}
 	db, err := sql.Open("sqlite", path)
 	return db, d, err
+}
+
+// sqlServerDSN is the driver's DSN for the part of a SQL Server URL after
+// the scheme, with the largest packet size unless the URL picks one.
+func sqlServerDSN(rest string) string {
+	dsn := "sqlserver:" + rest
+	u, err := neturl.Parse(dsn)
+	if err != nil || u.Query().Has("packet size") {
+		return dsn
+	}
+	q := u.Query()
+	q.Set("packet size", "32767")
+	u.RawQuery = q.Encode()
+	return u.String()
 }
 
 // Dialect returns the migrate.Dialect for a URL's scheme without opening a

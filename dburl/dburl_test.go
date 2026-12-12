@@ -55,3 +55,14 @@ func TestErrorsDoNotLeakPasswords(t *testing.T) {
 		}
 	}
 }
+
+func TestSQLServerPacketSizeDefaultsToTheLargest(t *testing.T) {
+	for in, want := range map[string]string{
+		"//sa:pw@h:1433?database=x":                  "sqlserver://sa:pw@h:1433?database=x&packet+size=32767",
+		"//sa:pw@h:1433?database=x&packet+size=4096": "sqlserver://sa:pw@h:1433?database=x&packet+size=4096",
+	} {
+		if got := sqlServerDSN(in); got != want {
+			t.Errorf("%s: got %s, want %s; 4 KB packets cost a read syscall each and made verify on SQL Server 1.7x slower on an amd64 runner", in, got, want)
+		}
+	}
+}

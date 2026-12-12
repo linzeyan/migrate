@@ -257,6 +257,15 @@ func upsertSQL(family string, t *table, rows int, types []string) string {
 	}
 	b.WriteString("INSERT INTO " + dstRef(family, t) + " (" + strings.Join(cols, ", ") + ") VALUES ")
 	values(false)
+	return onConflict(family, t, keys, &b)
+}
+
+// onConflict ends the INSERT in b, keys being t's quoted key columns, with
+// what PostgreSQL and SQLite do with a row the target has already.
+func onConflict(family string, t *table, keys []string, b *strings.Builder) string {
+	q := func(s string) string { return quoteIdent(family, s) }
+	cond := t.targetWhere
+	var sets []string
 	b.WriteString(" ON CONFLICT (" + strings.Join(keys, ", ") + ") DO ")
 	for _, c := range t.cols {
 		if !t.isKey(c) {
@@ -279,6 +288,25 @@ func upsertSQL(family string, t *table, rows int, types []string) string {
 		}
 	}
 	return b.String()
+}
+
+// pgStageSQL is upsertSQL over the staging table stage, whose text columns
+// v1, v2, … are cast to the target's column types.
+func pgStageSQL(t *table, types []string, stage string) string {
+	q := func(s string) string { return quoteIdent("postgres", s) }
+	cols := make([]string, len(t.cols))
+	src := make([]string, len(t.cols))
+	var keys []string
+	for i, c := range t.cols {
+		cols[i] = q(c.out())
+		src[i] = fmt.Sprintf("CAST(v%d AS %s)", i+1, types[i])
+		if t.isKey(c) {
+			keys = append(keys, q(c.out()))
+		}
+	}
+	var b strings.Builder
+	b.WriteString("INSERT INTO " + dstRef("postgres", t) + " (" + strings.Join(cols, ", ") + ") SELECT " + strings.Join(src, ", ") + " FROM " + stage)
+	return onConflict("postgres", t, keys, &b)
 }
 
 // mysqlCondUpdate is, on MySQL with Options.TargetWhere, the statement run

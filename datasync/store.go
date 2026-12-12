@@ -207,7 +207,7 @@ func (s *sqlStore) writePage(ctx context.Context, t *table, page []any, st state
 		return err
 	}
 	return inTx(ctx, s.dst, func(tx *sql.Tx) error {
-		if err := s.writers[t].upsert(ctx, tx, page, t.created); err != nil {
+		if err := s.writers[t].upsert(ctx, s.dst.conn, tx, page, t.created); err != nil {
 			return err
 		}
 		return saveState(ctx, tx, s.dst, s.job, t.id(), st.done, key, st.rows)
@@ -231,7 +231,7 @@ func (s *sqlStore) writeChanges(ctx context.Context, work []tableChanges, pos st
 			if err := w.delete(ctx, tx, wk.gone); err != nil {
 				return fmt.Errorf("%s: %w", wk.t.id(), err)
 			}
-			if err := w.upsert(ctx, tx, wk.rows, false); err != nil {
+			if err := w.upsert(ctx, s.dst.conn, tx, wk.rows, false); err != nil {
 				return fmt.Errorf("%s: %w", wk.t.id(), err)
 			}
 		}
