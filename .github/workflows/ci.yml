@@ -2,7 +2,17 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore: &documents
+      - "*.md"
+      - "**/README.md"
+      - "LICENSE"
+      - ".gitignore"
+      - ".githooks/**"
+      - "site/**"
+      - ".github/workflows/deploy-pages.yml"
+      - ".github/workflows/release.yml"
   pull_request:
+    paths-ignore: *documents
 
 permissions:
   contents: read
