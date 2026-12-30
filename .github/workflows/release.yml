@@ -40,7 +40,7 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - uses: jdx/mise-action@v5
+      - uses: jdx/mise-action@52c224d3fd1306f28093070a2459b5ad26d3fcf7 # v5.8.0
       - run: make release VERSION="${GITHUB_REF_NAME#v}"
       - run: cd build/dist && sha256sum migrate-* >"migrate-${GITHUB_REF_NAME#v}-checksums.txt"
       - name: Create the release
